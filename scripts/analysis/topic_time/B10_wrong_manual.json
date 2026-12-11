@@ -1,0 +1,752 @@
+{
+ "conv-48|Which US state did Jolene visit during her internship?|Alaska": {
+  "label": "R3",
+  "name": "implicit link, not retrieved",
+  "cat": "open_domain",
+  "orig_ok": false
+ },
+ "conv-49|What is a stress reliever for Evan?|Drawing, traveling, places with a beautiful view, yoga, sunsets or something comfortable for Evan": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-50|What type of car did Dave work on during the workshop?|classic muscle car": {
+  "label": "W1",
+  "name": "detail not written (caption / key clause)",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-48|How old is Jolene?|likely no more than 30; since she's in school": {
+  "label": "O",
+  "name": "open-domain speculation (gold is a guess)",
+  "cat": "open_domain",
+  "orig_ok": false
+ },
+ "conv-26|When did Melanie go on a hike after the roadtrip?|19 October 2023": {
+  "label": "W2",
+  "name": "coreference/context lost ('the activity', 'next month')",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-42|How many people attended the gaming party hosted by Nate in June 2022?|7": {
+  "label": "W3",
+  "name": "wrong time on the entry",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-41|What might John's degree be in?|Political science, Public administration, Public affairs": {
+  "label": "O",
+  "name": "open-domain speculation (gold is a guess)",
+  "cat": "open_domain",
+  "orig_ok": false
+ },
+ "conv-41|What might John's financial status be?|Middle-class or wealthy": {
+  "label": "O",
+  "name": "open-domain speculation (gold is a guess)",
+  "cat": "open_domain",
+  "orig_ok": false
+ },
+ "conv-49|In light of the health and dietary changes discussed, what would be an appropriate gift for both Evan and Sam to encourage their healthy lifestyles?|a cookbook with healthy recipes or a subscription to a healthy meal delivery service.": {
+  "label": "O",
+  "name": "open-domain speculation (gold is a guess)",
+  "cat": "open_domain",
+  "orig_ok": true
+ },
+ "conv-48|When did the Deboran and Jolene agree to go surfing?|in October 2023": {
+  "label": "W2",
+  "name": "coreference/context lost ('the activity', 'next month')",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-42|How many letters has Joanna recieved?|Two": {
+  "label": "A1",
+  "name": "count question",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-42|How many screenplays has Joanna written?|three": {
+  "label": "A1",
+  "name": "count question",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-42|What recipes has Joanna made?|dairy free vanilla cake with strawberry filling and coconut cream frosting, parfait, strawberry chocolate cake, chocolate coconut cupcakes, chocolate raspberry tart, chocolate cake with raspberries, blueberry cheesecake bars": {
+  "label": "R4",
+  "name": "aggregation: most pieces not retrieved",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-50|What specific location in Tokyo does Calvin mention being excited to explore?|Shinjuku": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-42|What nickname does Nate use for Joanna?|Jo": {
+  "label": "R3",
+  "name": "implicit link, not retrieved",
+  "cat": "open_domain",
+  "orig_ok": false
+ },
+ "conv-49|When did Evan have a drunken night with his friends?|January 9, 2023": {
+  "label": "L1",
+  "name": "locomo-audit label error",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-49|How many months lapsed between Sam's first and second doctor's appointment?|three months": {
+  "label": "A3",
+  "name": "date arithmetic / duration",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-48|Where did Jolene and her partner find a cool diving spot?|Phuket": {
+  "label": "A5",
+  "name": "multi-hop inference",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-50|What activity did Calvin enjoy during his summer drives?|feeling the wind blowing through his hair": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-26|When did Melanie read the book \"nothing is impossible\"?|2022": {
+  "label": "W4",
+  "name": "not stored at all",
+  "cat": "temporal",
+  "orig_ok": true
+ },
+ "conv-48|What did Deb share a photo of, which brought a smile to Jolene's face?|a yellow coffee cup with a handwritten message": {
+  "label": "W1",
+  "name": "detail not written (caption / key clause)",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-30|According to Gina, what makes Jon a perfect mentor and guide?|His positivity and determination": {
+  "label": "W1",
+  "name": "detail not written (caption / key clause)",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-49|Which places in Canada was Evan visiting in July 2023?|Banff, Rocky Mountains": {
+  "label": "W3",
+  "name": "wrong time on the entry",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-26|Would Caroline be considered religious?|Somewhat, but not extremely religious": {
+  "label": "O",
+  "name": "open-domain speculation (gold is a guess)",
+  "cat": "open_domain",
+  "orig_ok": false
+ },
+ "conv-41|What exciting news did Maria share on 16 June, 2023?|joined a gym": {
+  "label": "R2",
+  "name": "stored & explicit, not retrieved",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-50|What was the artists Calvin used to listen to when he was a kid?|Tupac and Dr. Dre": {
+  "label": "W2",
+  "name": "coreference/context lost ('the activity', 'next month')",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-48|How long did Jolene work on the robotics project given to her by her Professor?|four months": {
+  "label": "A3",
+  "name": "date arithmetic / duration",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-42|How did Nate celebrate winning the international tournament?|Taking time off to chill with pets": {
+  "label": "R3",
+  "name": "implicit link, not retrieved",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-49|When did Evan and Sam planned a trip to the beach together?|December, 2023": {
+  "label": "W2",
+  "name": "coreference/context lost ('the activity', 'next month')",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-30|What did Jon and Gina compare their entrepreneurial journeys to?|dancing together and supporting each other": {
+  "label": "R2",
+  "name": "stored & explicit, not retrieved",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-26|What does Melanie do with her family on hikes?|Roast marshmallows, tell stories": {
+  "label": "L1",
+  "name": "locomo-audit label error",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-30|What do the dancers in the photo represent?|They are performing at the festival": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-49|How many roadtrips did Evan take in May 2023?|two": {
+  "label": "A1",
+  "name": "count question",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-50|Who did Calvin invite to see him perform in Boston on 13 November, 2023?|his old high school buddy": {
+  "label": "W1",
+  "name": "detail not written (caption / key clause)",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-26|What painting did Melanie show to Caroline on October 13, 2023?|A painting inspired by sunsets with a pink sky.": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-26|How many children does Melanie have?|3": {
+  "label": "A1",
+  "name": "count question",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-42|What kind of lighting does Nate's gaming room have?|red and purple lighting": {
+  "label": "L5",
+  "name": "answer only in the image",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-50|What does help Calvin stay connected to the creative process?|Calvin stays connected to the creative process by always staying up-to-date on world events and watching documentaries about artists.": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-48|What picture did Jolene share related to feeling overwhelmed?|a photo of a desk with a notebook and a computer monitor": {
+  "label": "W1",
+  "name": "detail not written (caption / key clause)",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-26|What did Mel and her kids paint in their latest project in July 2023?|a sunset with a palm tree": {
+  "label": "W1s",
+  "name": "caption in a separate unlinked 'sent image' entry",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-50|What is Calvin excited about after the tour?|exploring and growing his brand": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-26|How long ago was Caroline's 18th birthday?|10 years ago": {
+  "label": "A3",
+  "name": "date arithmetic / duration",
+  "cat": "temporal",
+  "orig_ok": true
+ },
+ "conv-42|How many hikes has Joanna been on?|Four": {
+  "label": "A1",
+  "name": "count question",
+  "cat": "open_domain",
+  "orig_ok": true
+ },
+ "conv-30|What kind of professional experience did Gina get accepted for on May 23, 2023?|fashion internship": {
+  "label": "R1",
+  "name": "time filter (question date != entry date)",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-42|What game has Nate been playing nonstop with a futuristic setting and gameplay on October 9, 2022?|Cyberpunk 2077": {
+  "label": "W3",
+  "name": "wrong time on the entry",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-48|What activity does Deborah incorporate into her daily routine after going for a morning jog in the park?|spending time with loved ones": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-42|What is one of Joanna's favorite movies?|\"Eternal Sunshineof the Spotless Mind\"": {
+  "label": "W2",
+  "name": "coreference/context lost ('the activity', 'next month')",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-42|When did Joanna plan on going to Nate's to watch him play with his turtles?|10 November, 2022": {
+  "label": "W2",
+  "name": "coreference/context lost ('the activity', 'next month')",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-26|When is Melanie's daughter's birthday?|13 August": {
+  "label": "W3",
+  "name": "wrong time on the entry",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-49|What health issue did Sam face that motivated him to change his lifestyle?|Weight problem": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-50|What does Dave do when he feels his creativity is frozen?|immerse himself in something he loves": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-48|What activities does Deborah pursue besides practicing and teaching yoga?|biking, going to art shows, running, organizing workshops to practice mindfulness and self-care, surfing, gardening": {
+  "label": "R4",
+  "name": "aggregation: most pieces not retrieved",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-42|What do both Joanna and Nate appreciate the beauty of?|Nature": {
+  "label": "R4",
+  "name": "aggregation: most pieces not retrieved",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-26|Where did Caroline move from 4 years ago?|Sweden": {
+  "label": "R2",
+  "name": "stored & explicit, not retrieved",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-42|How long did it take for Joanna to finish writing her book?|four months": {
+  "label": "L1",
+  "name": "locomo-audit label error",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-41|What job might Maria pursue in the future?|Shelter coordinator, Counselor": {
+  "label": "O",
+  "name": "open-domain speculation (gold is a guess)",
+  "cat": "open_domain",
+  "orig_ok": false
+ },
+ "conv-48|Which countries has Deborah traveled to?|Thailand, Brazil": {
+  "label": "L1",
+  "name": "locomo-audit label error",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-50|How many Ferraris does Calvin own?|two": {
+  "label": "A1",
+  "name": "count question",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-48|What did Jolene recently play that she described to Deb?|a card game about cats": {
+  "label": "L2",
+  "name": "question names the wrong speaker",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-50|Which band was Dave's favorite at the music festival in April 2023?|Aerosmith": {
+  "label": "L3",
+  "name": "question date/year wrong",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-26|What did the posters at the poetry reading say?|\"Trans Lives Matter\"": {
+  "label": "W1",
+  "name": "detail not written (caption / key clause)",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-30|When did Jon start expanding his studio's social media presence?|April, 2023": {
+  "label": "W3",
+  "name": "wrong time on the entry",
+  "cat": "temporal",
+  "orig_ok": true
+ },
+ "conv-30|How long did it take for Jon to open his studio?|six months": {
+  "label": "L1",
+  "name": "locomo-audit label error",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-50|How long was the car modification workshop in San Francisco?|two weeks": {
+  "label": "A3",
+  "name": "date arithmetic / duration",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-48|Why did Jolene sometimes put off doing yoga?|She's more interested in playing video games": {
+  "label": "R3",
+  "name": "implicit link, not retrieved",
+  "cat": "open_domain",
+  "orig_ok": false
+ },
+ "conv-50|What did Calvin and his friends arrange for in the park?|regular walks together": {
+  "label": "L2",
+  "name": "question names the wrong speaker",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-26|What did Melanie paint recently?|sunset": {
+  "label": "W1s",
+  "name": "caption in a separate unlinked 'sent image' entry",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-42|When did Joanna start writing her third screenplay?|May 2022": {
+  "label": "R2",
+  "name": "stored & explicit, not retrieved",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-49|Who did Evan tell about his marriage?|To Sam, to his friends from work, and to his and his wife's families.": {
+  "label": "A2",
+  "name": "list incomplete",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-48|When did Jolene buy her pet snake?|A year ago": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-42|What state did Joanna visit in summer 2021?|Indiana": {
+  "label": "L3",
+  "name": "question date/year wrong",
+  "cat": "open_domain",
+  "orig_ok": false
+ },
+ "conv-42|When did Joanna plan to go over to Nate's and share recipes?|5 November, 2022.": {
+  "label": "W2",
+  "name": "coreference/context lost ('the activity', 'next month')",
+  "cat": "temporal",
+  "orig_ok": true
+ },
+ "conv-41|Does John live close to a beach or the mountains?|beach": {
+  "label": "O",
+  "name": "open-domain speculation (gold is a guess)",
+  "cat": "open_domain",
+  "orig_ok": true
+ },
+ "conv-26|What did Melanie do after the road trip to relax?|Went on a nature walk or hike": {
+  "label": "W2",
+  "name": "coreference/context lost ('the activity', 'next month')",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-30|What do Jon and Gina both have in common?|They lost their jobs and decided to start their own businesses.": {
+  "label": "R4",
+  "name": "aggregation: most pieces not retrieved",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-42|How many times has Nate taken his turtles on a walk?|Twice.": {
+  "label": "A1",
+  "name": "count question",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-49|When did Evan's son fall off his bike?|Thursday before December 17, 2023.": {
+  "label": "L1",
+  "name": "locomo-audit label error",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-50|Does Dave's shop employ a lot of people?|Yes": {
+  "label": "O",
+  "name": "open-domain speculation (gold is a guess)",
+  "cat": "open_domain",
+  "orig_ok": false
+ },
+ "conv-42|What things has Nate reccomended to Joanna?|A pet,\"The Lord of the Rings\" movies,a dragon book series,coconut flavoring,\"Project Hail Mary\" book,Xenoblade Chronicles, dairy-free margarine, coconut oil": {
+  "label": "L1",
+  "name": "locomo-audit label error",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-49|What did Evan start painting years ago due to being inspired by a friend's gift?|forest scene": {
+  "label": "W1",
+  "name": "detail not written (caption / key clause)",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-41|How many dogs has Maria adopted from the dog shelter she volunteers at?|two": {
+  "label": "A1",
+  "name": "count question",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-26|When did Melanie paint a sunrise?|2022": {
+  "label": "W1",
+  "name": "detail not written (caption / key clause)",
+  "cat": "temporal",
+  "orig_ok": true
+ },
+ "conv-49|What dish did Sam make on 18 August, 2023 that turned out flavorful?|grilled dish with salmon and vegetables": {
+  "label": "L3",
+  "name": "question date/year wrong",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-41|What community service did Maria mention that she was involved in on 31 July, 2023?|volunteered at a homeless shelter": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-50|Which city was Calvin visiting in August 2023?|Miami": {
+  "label": "R2",
+  "name": "stored & explicit, not retrieved",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-50|How many times has Calvin had to deal with insurance paperwork?|two times": {
+  "label": "A1",
+  "name": "count question",
+  "cat": "multi_hop",
+  "orig_ok": false
+ },
+ "conv-42|When did Joanna make a chocolate tart with raspberries?|5 October, 2022": {
+  "label": "W1s",
+  "name": "caption in a separate unlinked 'sent image' entry",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-26|What kind of art does Caroline make?|abstract art": {
+  "label": "L1",
+  "name": "locomo-audit label error",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-42|What Console does Nate own?|A Nintendo Switch; since the game \"Xenoblade 2\" is made for this console.": {
+  "label": "O",
+  "name": "open-domain speculation (gold is a guess)",
+  "cat": "open_domain",
+  "orig_ok": true
+ },
+ "conv-41|What did Maria donate to a homeless shelter in December 2023?|old car": {
+  "label": "L3",
+  "name": "question date/year wrong",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-42|What alternative career might Nate consider after gaming?|an animalkeeper at a localzoo and workingwith turtles; as heknows a great dealabout turtles andhow to care for them,and he enjoys it.": {
+  "label": "O",
+  "name": "open-domain speculation (gold is a guess)",
+  "cat": "open_domain",
+  "orig_ok": false
+ },
+ "conv-26|What kind of pot did Mel and her kids make with clay?|a cup with a dog face on it": {
+  "label": "W1s",
+  "name": "caption in a separate unlinked 'sent image' entry",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-42|When did Nate get Tilly for Joanna?|25 May, 2022": {
+  "label": "W2",
+  "name": "coreference/context lost ('the activity', 'next month')",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-41|When did John have his first firefighter call-out?|The sunday before 3` July 2023": {
+  "label": "L1",
+  "name": "locomo-audit label error",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-50|When did Dave start his car maintenance shop?|May 1, 2023": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "temporal",
+  "orig_ok": true
+ },
+ "conv-41|What type of workout class did Maria start doing in December 2023?|aerial yoga": {
+  "label": "L3",
+  "name": "question date/year wrong",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-49|What movie did Sam watch that motivated him to keep up with his routine?|The Godfather": {
+  "label": "W4",
+  "name": "not stored at all",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-42|What does Joanna do while she writes?|have a stuffed animal dog named Tilly with her": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-50|What does Calvin do to relax?|take long drives in his car, embrace nature, fixing cars": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-50|What was Calvin excited to do after getting his car fixed on 7 July, 2023?|get back on the road": {
+  "label": "W4",
+  "name": "not stored at all",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-41|What causes has John done events for?|Toy drive, Community food drive, veterans, domestic violence": {
+  "label": "A2",
+  "name": "list incomplete",
+  "cat": "multi_hop",
+  "orig_ok": true
+ },
+ "conv-41|Which activity has John done apart from yoga at the studio?|weight training": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-49|What fun activity did Evan mention doing in July 2023?|skiing": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-49|What electronics issue has been frustrating Sam lately?|malfunctioning navigation app on the new phone": {
+  "label": "W2",
+  "name": "coreference/context lost ('the activity', 'next month')",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-50|Where was Dave in the last two weeks of August 2023?|San Francisco": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-49|When did Evan go skiing in Banff?|July 2023": {
+  "label": "W3",
+  "name": "wrong time on the entry",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-49|What painting did Evan share with Sam in October?|a cactus in the desert": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-48|What has Jolene been focusing on lately besides studying?|relationship with her partner": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-50|What hobby did Calvin take up recently?|Photography": {
+  "label": "L2",
+  "name": "question names the wrong speaker",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-50|When did Calvin first get interested in cars?|at an early age": {
+  "label": "L2",
+  "name": "question names the wrong speaker",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-26|When did Caroline go to a pride parade during the summer?|The week before 3 July 2023": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-30|When Gina has lost her job at Door Dash?|January, 2023": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "temporal",
+  "orig_ok": true
+ },
+ "conv-48|According to Jolene, what does exercise help her to feel?|connected to her body": {
+  "label": "L2",
+  "name": "question names the wrong speaker",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-49|What adventurous theme is emerging in Evan's life as mentioned by Sam?|helping lost tourists": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-48|When did Jolene finish her robotics project?|May 2023": {
+  "label": "W2",
+  "name": "coreference/context lost ('the activity', 'next month')",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-49|What food did Sam share a photo of on 19 August, 2023?|bowl of spinach, avocado, and strawberries": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-50|When was Calvin's concert in Tokyo?|last week of May 2023": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-50|When did Dave take a photo of a Boston clock tower?|September 2023": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "temporal",
+  "orig_ok": true
+ },
+ "conv-50|What inspired Calvin's recent music?|Struggles that people go through": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-41|What event did John volunteer at last weekend?|career fair at a local school": {
+  "label": "A4",
+  "name": "right entry in prompt, picked a distractor",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-49|What significant event happened in Sam's life towards the end of summer 2023?|He fell in love with a Canadian woman": {
+  "label": "L2",
+  "name": "question names the wrong speaker",
+  "cat": "temporal",
+  "orig_ok": false
+ },
+ "conv-26|What are Caroline's plans for the summer?|researching adoption agencies": {
+  "label": "W2",
+  "name": "coreference/context lost ('the activity', 'next month')",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-41|In what activity did Maria and her church friends participate in July 2023?|hiking": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "single_hop",
+  "orig_ok": true
+ },
+ "conv-50|What is the toughest part of car restoration according to Dave?|Paying extra attention to detail": {
+  "label": "L4",
+  "name": "ambiguous question, prediction also supported",
+  "cat": "single_hop",
+  "orig_ok": false
+ },
+ "conv-41|When did John take a road trip to the Pacific Northwest?|2022": {
+  "label": "W3",
+  "name": "wrong time on the entry",
+  "cat": "temporal",
+  "orig_ok": false
+ }
+}
