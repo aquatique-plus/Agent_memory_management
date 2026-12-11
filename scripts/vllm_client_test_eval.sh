@@ -68,6 +68,13 @@ mkdir -p $LOG_DIR $TMPDIR $RAY_TMPDIR $HYDRA_RUN_DIR $SCRATCH_DIR \
          $EMBEDDING_CACHE_DIR $MEMORY_CACHE_DIR $MEMORY_CACHE_DIR_VAL $MEMORY_CACHE_DIR_TEST \
          $OPENAI_CACHE_DIR $TEACHER_CACHE_DIR
 
+# Resume (with REMA_TEST_START_BATCH): seed this job's test snapshot dir with a cut-off job's snapshots.
+if [ -n "${RESUME_TEST_CACHE:-}" ]; then
+    [ -d "$RESUME_TEST_CACHE" ] || { echo "[test-eval] ERROR: RESUME_TEST_CACHE $RESUME_TEST_CACHE missing"; exit 1; }
+    cp -a "$RESUME_TEST_CACHE/." "$MEMORY_CACHE_DIR_TEST/"
+    echo "[test-eval] resume: copied snapshots from $RESUME_TEST_CACHE, start batch ${REMA_TEST_START_BATCH:-0}"
+fi
+
 export HYDRA_FULL_ERROR=1
 export HF_TOKEN="${HF_TOKEN:?Set HF_TOKEN via env or sourced .env file}"
 export WANDB_API_KEY="${WANDB_API_KEY:?Set WANDB_API_KEY via env or sourced .env file}"
@@ -84,7 +91,10 @@ cd $REPO
 #     local vLLM judge server via the rendezvous dir (original behaviour).
 # ---------------------------------------------------------------------------
 WAIT_INTERVAL=5
-if [ "${USE_OPENAI_API_JUDGE:-0}" = "1" ]; then
+if [ "${REMA_SKIP_QA:-0}" = "1" ]; then
+    # Memory-only eval (eval_locomo.sbatch MEMORY_ONLY=1): rema.py never calls the answer agent.
+    echo "[test-eval] REMA_SKIP_QA=1: no answer agent, QA predictions left empty"
+elif [ "${USE_OPENAI_API_JUDGE:-0}" = "1" ]; then
     export JUDGE_PROVIDER=openai
     export JUDGE_BASE_URLS="${JUDGE_BASE_URLS:-https://api.openai.com/v1}"
     export JUDGE_API_KEY="${OPENAI_API_KEY:?Set OPENAI_API_KEY via env or sourced .env file}"
@@ -145,7 +155,8 @@ echo "[test-eval] RUN_TAG: $RUN_TAG"
 
 # Use pre-processed data (max_sessions=32, all 7 test convs)
 DATASET_DIR=${DATASET_DIR_OVERRIDE:-/nfs/roberts/scratch/pi_qc88/wf287/memory_r2/data/locomo/processed}
-NUM_TEST_CONVS=7    # 7 held-out test convs (conv-41,49,50,42,48,30,26); conv-47 reserved for train
+NUM_TEST_CONVS=${TEST_BATCH_CONVS:-7}    # 7 held-out test convs (conv-41,49,50,42,48,30,26); conv-47 reserved for train
+                                         # TEST_BATCH_CONVS: conversations per test batch for bigger test sets (LongMemEval)
 NUM_VAL_CONVS=1
 NUM_TRAIN_CONVS=4   # train_batch_size * rollout.n must be divisible by N_GPUS (trainer validation requirement)
 N_GPUS=${N_GPUS:-4} # GPUs for the memory manager (policy); the answer agent runs on its own GPU

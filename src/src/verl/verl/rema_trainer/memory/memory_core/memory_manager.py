@@ -12,6 +12,8 @@ import json
 import os
 from pathlib import Path
 from verl.rema_trainer.memory.memory_core.memory import Memory
+from verl.rema_trainer.memory.memory_core.time_normalize import normalize_relative_time
+from verl.rema_trainer.memory.memory_core import topic_time as _topic_time
 
 
 class MemoryManager:
@@ -28,14 +30,29 @@ class MemoryManager:
     This allows for more flexible usage patterns (e.g., managing multiple conversations).
     """
     
-    def __init__(self, embedding_method: str = "openai", enable_cache: bool = True):
+    def __init__(self, embedding_method: str = "openai", enable_cache: bool = True,
+                 allowed_operations: Optional[set] = None, normalize_time: bool = False,
+                 topic_time: bool = False, topic_time_threshold: float = _topic_time.DEFAULT_THRESHOLD,
+                 topic_time_sibling_facts: bool = False):
         """
         Initialize the memory manager.
         
         Args:
             embedding_method: Default embedding method for creating new memories
             enable_cache: Whether to enable embedding cache by default
+            allowed_operations: lowercase operation names the executor may use (None = all). Others fail with
+                an error (e.g. {"insert", "skip"} for the INSERT / SKIP action space).
+            normalize_time: rule-based relative -> absolute time on INSERT / UPDATE contents (time_normalize.py),
+                e.g. "last week" -> "last week (the week before 16 June 2023)" from the fact's session_time.
+            topic_time: INSERTs store the extractor's `topic` and an absolute `time` (topic_time.assign_time:
+                the fact's own time, else the time of the most similar timed sentence of its source turn if the
+                cosine >= topic_time_threshold, else the session date). Content is stored as extracted.
         """
+        self.normalize_time = normalize_time
+        self.topic_time = topic_time
+        self.topic_time_threshold = topic_time_threshold
+        self.topic_time_sibling_facts = topic_time_sibling_facts  # also inherit from same-turn facts with own time
+        self.allowed_operations = set(allowed_operations) if allowed_operations else None
         self.embedding_method = embedding_method
         self.enable_cache = enable_cache
         self.operation_history: List[Dict[str, Any]] = []
@@ -100,9 +117,16 @@ class MemoryManager:
             
             # Normalize operation to lowercase for consistency
             operation = operation.lower()
-            
+
+            allowed = getattr(self, "allowed_operations", None)
+            if allowed is not None and operation not in allowed:
+                return self._error_result(f"Operation not allowed in this action space: {operation}")
+
             # Route to appropriate handler
-            if operation == "insert":
+            if operation == "skip":
+                # Explicit no-op (INSERT / SKIP action space): the fact is deliberately not stored.
+                result = {"status": "success", "operation": "skip", "message": "Skipped"}
+            elif operation == "insert":
                 result = self._handle_insert(memory, command)
             elif operation == "update":
                 result = self._handle_update(memory, command)
@@ -163,7 +187,21 @@ class MemoryManager:
             insert_total = 0
             delete_total = 0
             update_total = 0
-            
+
+            if self.topic_time and self.topic_time_sibling_facts:
+                # Time-bearing facts of the same source turn (dia_id) in this batch: inheritance candidates for
+                # that turn's facts without their own time (topic_time.assign_time).
+                timed_by_dia: Dict[str, list] = {}
+                for c in commands:
+                    if isinstance(c, dict) and str(c.get("operation", "")).lower() == "insert" and isinstance(c.get("content"), str):
+                        v = _topic_time.text_intervals(c["content"], c.get("session_time"))
+                        if v:
+                            timed_by_dia.setdefault(str(c.get("dia_id")), []).append((c["content"], v))
+                for c in commands:
+                    if isinstance(c, dict) and str(c.get("operation", "")).lower() == "insert":
+                        c["_sibling_timed_facts"] = [x for x in timed_by_dia.get(str(c.get("dia_id")), [])
+                                                     if x[0] != c.get("content")]
+
             for i, command in enumerate(commands):
                 result = self.execute_command(memory, command)
                 
@@ -190,7 +228,7 @@ class MemoryManager:
                     "command_index": i,
                     "command": command,
                     "result": result,
-                    "command_dia_id": command_dia_id if is_success else None,
+                    "command_dia_id": command_dia_id if is_success and op_type != "skip" else None,
                 })
                 
                 # Count total operations by type
@@ -277,7 +315,19 @@ class MemoryManager:
             return self._error_result(f"'content' must be a string, got {type(content).__name__}: {content}")
         if not isinstance(dia_id, str):
             return self._error_result(f"'dia_id' must be a string, got {type(dia_id).__name__}: {dia_id}")
-        
+        extra = None
+        if self.topic_time:
+            topic = command.get("topic")
+            extra = {"topic": topic.strip() if isinstance(topic, str) and topic.strip() else None}
+            try:
+                extra.update(_topic_time.assign_time(content, command.get("turn_text"), session_time,
+                                                     memory._get_embeddings_batch, self.topic_time_threshold,
+                                                     sibling_timed_facts=command.get("_sibling_timed_facts")))
+            except Exception as e:
+                return self._error_result(f"Insert failed (time assignment): {e}")
+        elif self.normalize_time:
+            content, _ = normalize_relative_time(content, session_time)
+
         try:
             turn_data = memory.insert(
                 sample_id=sample_id,
@@ -285,7 +335,8 @@ class MemoryManager:
                 session_time=session_time,
                 speaker=speaker,
                 content=content,
-                dia_id=dia_id
+                dia_id=dia_id,
+                extra=extra,
             )
             
             return {
@@ -331,7 +382,11 @@ class MemoryManager:
             return self._error_result(f"'session_id' must be an integer when provided, got {type(session_id).__name__}: {session_id}")
         if session_time is not None and not isinstance(session_time, str):
             return self._error_result(f"'session_time' must be a string when provided, got {type(session_time).__name__}: {session_time}")
-        
+        if self.normalize_time:
+            ref_time = session_time or next((t.get("last_session_time") or t.get("session_time")
+                                             for t in memory.memories if t["memory_id"] == memory_id), None)
+            content, _ = normalize_relative_time(content, ref_time)
+
         try:
             updated_turn = memory.update(
                 memory_id,
@@ -675,10 +730,10 @@ class MemoryManager:
             return []
 
         sample_id = conv_id
-        # All turns belong to the same conversation and session, so we can use the first turn's metadata
+        # Default: the first turn's session. Turns from other sessions (tail padding with the next session's
+        # turns) are looked up by dia_id, so their facts keep their own session_id / session_time.
         first_turn = turns[0]
-        session_id = first_turn.get("session_id")
-        session_time = first_turn.get("session_time")
+        by_dia = {str(t.get("dia_id")): t for t in turns if isinstance(t, dict) and t.get("dia_id") is not None}
 
         for op in operations:
             # Skip if operation is not a dict (malformed)
@@ -694,6 +749,12 @@ class MemoryManager:
                 continue
             op["operation"] = operation_value.lower()
             if op["operation"] in {"insert", "update"}:
+                d = op.get("dia_id")
+                d = d[0] if isinstance(d, list) and d else d
+                d = d.split(",")[0].strip() if isinstance(d, str) else d
+                src = by_dia.get(str(d), first_turn)
+                session_id = src.get("session_id", first_turn.get("session_id"))
+                session_time = src.get("session_time", first_turn.get("session_time"))
                 # Only set metadata when it's not already provided
                 if sample_id is not None:
                     op.setdefault("sample_id", sample_id)
@@ -701,6 +762,8 @@ class MemoryManager:
                     op.setdefault("session_id", session_id)
                 if session_time is not None:
                     op.setdefault("session_time", session_time)
+                if self.topic_time and str(d) in by_dia:
+                    op.setdefault("turn_text", by_dia[str(d)].get("text"))
 
         return operations
 

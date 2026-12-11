@@ -42,10 +42,17 @@
 #   CKPT_TRAIN_JOB       training job id; sets CKPT_EXP_DIR to $SCRATCH/checkpoints/curr_*_<id>_*
 #   CKPT_EXP_DIR         training run dir (checkpoints/<exp>); evaluates global_step_<best>/hf_fixed from its
 #                        best_checkpoint_info.txt (overrides MODEL_PATH_OVERRIDE)
+#   CKPT_STEP            evaluate global_step_<CKPT_STEP>/hf_fixed instead of the best-on-val step
 #   SEGMENTS_FILE        surprisal segments.json: test data gets segment_bounds_json (pair with
 #                        +actor_rollout_ref.rollout.use_segment_bounds=True and MAX_NUM_TURNS >= max segments)
+#   SEGMENTS_FILE=dyn    fact-token dynamic segments of the evaluated step: $CKPT_EXP_DIR/dyn_segments/step_<step>.json
+#                        (written by rema_trainer/dyn_segments.py during training)
 #   MAX_NUM_TURNS        rollout turns per session (client default 6)
 #   EVAL_DATA_SEED       data_preprocess.py seed for the regenerated eval data (test split is fixed by TEST_IDS)
+#   MEMORY_ONLY=1        memory banks only: all GPUs (1 is fine) run the memory manager, no answer agent,
+#                        empty QA predictions (REMA_SKIP_QA); answer from the banks afterwards
+#   EVAL_TEST_JSON       LoCoMo-format json whose conversations all form the test split (LongMemEval, 2026-12-03);
+#                        pair with TEST_BATCH_CONVS (conversations per test batch, vllm_client_test_eval.sh)
 
 set -uo pipefail
 
@@ -60,6 +67,14 @@ mkdir -p "$SCRATCH/logs"
 # Split the 3 allocated GPUs: first -> answer agent, other two -> memory manager
 # ---------------------------------------------------------------------------
 IFS=',' read -ra GPUS <<< "${CUDA_VISIBLE_DEVICES:?CUDA_VISIBLE_DEVICES not set (run under sbatch with --gres=gpu:h200:3)}"
+if [ "${MEMORY_ONLY:-0}" = "1" ]; then
+    # MEMORY_ONLY=1 (2026-12-03): write the memory banks only, every GPU goes to the memory manager, no answer
+    # agent is started and QA predictions stay empty (REMA_SKIP_QA); answer later from the dumped banks.
+    export REMA_SKIP_QA=1
+    AA_GPU=none
+    MM_GPUS=$CUDA_VISIBLE_DEVICES
+    MM_N_GPUS=${#GPUS[@]}
+else
 # 3 GPUs (default) -> 1 answer agent + 2 memory manager; 2 GPUs (e.g. --gres=gpu:h100:2) -> 1 + 1.
 if [ "${#GPUS[@]}" -ne 3 ] && [ "${#GPUS[@]}" -ne 2 ]; then
     echo "[eval] ERROR: expected 2 or 3 GPUs, got CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
@@ -68,6 +83,7 @@ fi
 AA_GPU=${GPUS[0]}
 MM_GPUS=$(IFS=','; echo "${GPUS[*]:1}")
 MM_N_GPUS=$(( ${#GPUS[@]} - 1 ))
+fi
 echo "[eval] node=$(hostname) job=$SLURM_JOB_ID answer-agent GPU=$AA_GPU memory-manager GPUs=$MM_GPUS"
 
 export ANSWER_AGENT_MODEL=${ANSWER_AGENT_MODEL:-ahmedehabb/Memory-R2-answer-agent}
@@ -77,11 +93,17 @@ if [ -n "${CKPT_TRAIN_JOB:-}" ]; then
     [ -n "$CKPT_EXP_DIR" ] || { echo "[eval] ERROR: no checkpoint dir for training job $CKPT_TRAIN_JOB"; exit 1; }
 fi
 if [ -n "${CKPT_EXP_DIR:-}" ]; then
-    if [ ! -f "$CKPT_EXP_DIR/best_checkpoint_info.txt" ]; then
+    if [ -z "${CKPT_STEP:-}" ] && [ ! -f "$CKPT_EXP_DIR/best_checkpoint_info.txt" ]; then
         echo "[eval] ERROR: no $CKPT_EXP_DIR/best_checkpoint_info.txt"
         exit 1
     fi
-    export MODEL_PATH_OVERRIDE=$CKPT_EXP_DIR/global_step_$(cat "$CKPT_EXP_DIR/best_checkpoint_info.txt")/hf_fixed
+    EVAL_STEP=${CKPT_STEP:-$(cat "$CKPT_EXP_DIR/best_checkpoint_info.txt")}
+    export MODEL_PATH_OVERRIDE=$CKPT_EXP_DIR/global_step_${EVAL_STEP}/hf_fixed
+    echo "[eval] checkpoint: $MODEL_PATH_OVERRIDE"
+    if [ "${SEGMENTS_FILE:-}" = "dyn" ]; then
+        SEGMENTS_FILE=$CKPT_EXP_DIR/dyn_segments/step_${EVAL_STEP}.json
+        [ -f "$SEGMENTS_FILE" ] || { echo "[eval] ERROR: no $SEGMENTS_FILE"; exit 1; }
+    fi
     if [ ! -f "$MODEL_PATH_OVERRIDE/config.json" ]; then
         echo "[eval] ERROR: $MODEL_PATH_OVERRIDE is not a converted HF checkpoint"
         exit 1
@@ -133,6 +155,17 @@ mkdir -p "$DATASET_DIR_OVERRIDE"
     --seed "${EVAL_DATA_SEED:-2843377488}" --output_dir "$DATASET_DIR_OVERRIDE" \
     ${SEGMENTS_FILE:+--segments_file "$SEGMENTS_FILE"}) > "$SCRATCH/logs/eval_preprocess_$SLURM_JOB_ID.log" 2>&1 \
     || { echo "[eval] ERROR: preprocessing failed, see $SCRATCH/logs/eval_preprocess_$SLURM_JOB_ID.log"; exit 1; }
+# EVAL_TEST_JSON: LoCoMo-format json (e.g. LongMemEval via scripts/data/lme_to_locomo.py) whose conversations ALL
+# become the test split; train/val parquet stay the LoCoMo ones above (the trainer needs them to start).
+if [ -n "${EVAL_TEST_JSON:-}" ]; then
+    (cd "$REPO" && "$CONDA_ENV/bin/python" data/locomo/data_preprocess.py --max_sessions 32 \
+        --seed "${EVAL_DATA_SEED:-2843377488}" --train_convs 0 --val_convs 0 --test_convs 1000000 \
+        --input_json "$EVAL_TEST_JSON" --output_dir "$DATASET_DIR_OVERRIDE/ext_test") \
+        >> "$SCRATCH/logs/eval_preprocess_$SLURM_JOB_ID.log" 2>&1 \
+        || { echo "[eval] ERROR: preprocessing $EVAL_TEST_JSON failed"; exit 1; }
+    cp "$DATASET_DIR_OVERRIDE/ext_test/test.parquet" "$DATASET_DIR_OVERRIDE/ext_test/test.json" "$DATASET_DIR_OVERRIDE/"
+    echo "[eval] test split replaced by $EVAL_TEST_JSON"
+fi
 echo "[eval] eval data -> $DATASET_DIR_OVERRIDE ${SEGMENTS_FILE:+(segments: $SEGMENTS_FILE)}"
 
 # ---------------------------------------------------------------------------
@@ -141,7 +174,10 @@ echo "[eval] eval data -> $DATASET_DIR_OVERRIDE ${SEGMENTS_FILE:+(segments: $SEG
 #    through the training launcher (TP=1: the ~65GB MXFP4 weights leave plenty of KV cache on an H200);
 #    that launcher writes no rendezvous file, so we write it here.
 # ---------------------------------------------------------------------------
-if [[ "$ANSWER_AGENT_MODEL" == *gpt-oss* ]]; then
+AA_PID=""
+if [ "${MEMORY_ONLY:-0}" = "1" ]; then
+    echo "[eval] MEMORY_ONLY=1: no answer agent"
+elif [[ "$ANSWER_AGENT_MODEL" == *gpt-oss* ]]; then
     echo "$(hostname):${VLLM_PORT}" > "$RENDEZVOUS_DIR/server_0.txt"
     CUDA_VISIBLE_DEVICES=$AA_GPU VLLM_JUDGE_MODEL=$ANSWER_AGENT_MODEL VLLM_TENSOR_PARALLEL=1 \
         VLLM_BASE_PORT=$VLLM_PORT SERVER_LOG_DIR=$SCRATCH/logs/answer_agent_$SLURM_JOB_ID \
@@ -154,10 +190,12 @@ else
     CUDA_VISIBLE_DEVICES=$AA_GPU HF_HUB_OFFLINE=${ANSWER_AGENT_HF_OFFLINE:-0} bash "$SCRIPTS/vllm_server_answer_agent.sh" \
         > "$SCRATCH/logs/answer_agent_$SLURM_JOB_ID.log" 2>&1 &
 fi
-AA_PID=$!
+[ "${MEMORY_ONLY:-0}" = "1" ] || AA_PID=$!
 cleanup() {
-    pkill -P "$AA_PID" 2>/dev/null   # vllm + tee first, before they get reparented
-    kill "$AA_PID" 2>/dev/null
+    if [ -n "$AA_PID" ]; then
+        pkill -P "$AA_PID" 2>/dev/null   # vllm + tee first, before they get reparented
+        kill "$AA_PID" 2>/dev/null
+    fi
     rm -rf "$RENDEZVOUS_DIR" "$NODE_LOCAL_DIR"
 }
 trap cleanup EXIT
@@ -239,7 +277,8 @@ BANK_DST=$REMA_QA_DUMP_DIR/${RUN_TAG}_${RUN_TS}/memory_bank
 if [ -d "$BANK_SRC" ]; then
     mkdir -p "$BANK_DST"
     (cd "$BANK_SRC" && find . -name '*.json' -print0 | cpio -0pdm --quiet "$BANK_DST")
-    for conv in "$BANK_DST"/epoch_*/conv-*; do
+    for conv in "$BANK_DST"/epoch_*/*/; do   # any conv id (LongMemEval question ids too)
+        conv=${conv%/}
         last=$(ls "$conv" | grep -E '^chunk_[0-9]+_idx_0\.json$' | sort -V | tail -1)
         [ -n "$last" ] && mkdir -p "$BANK_DST/final" && cp "$conv/$last" "$BANK_DST/final/$(basename "$conv").json"
     done

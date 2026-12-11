@@ -752,6 +752,26 @@ class RayReMATrainer(object):
 
         self.accumulated_batches = []
 
+        # Fact-token-driven dynamic segmentation (rema_trainer/dyn_segments.py): enabled by +trainer.dyn_seg_features.
+        self.dyn_segmenter = None
+        if self.config.trainer.get('dyn_seg_features', None):
+            from verl.rema_trainer.dyn_segments import DynamicSegmenter
+            assert self.config.actor_rollout_ref.rollout.get('use_segment_bounds', False), \
+                "dyn_seg_features needs rollout.use_segment_bounds (initial segments from data_preprocess --segments_file)"
+            self.dyn_segmenter = DynamicSegmenter(
+                self.config.trainer.dyn_seg_features,
+                max_num_turns_ref=self.config.trainer.get('dyn_seg_max_num_turns_ref', 4),
+                max_segments=self.config.actor_rollout_ref.rollout.max_num_turns,
+                min_tail_frac=self.config.trainer.get('dyn_seg_min_tail_frac', 0.5),
+                ridge_rel=self.config.trainer.get('dyn_seg_ridge', 1e-2),
+                out_dir=os.path.join(self.config.trainer.default_local_dir, 'dyn_segments'),
+                pad_mode=self.config.trainer.get('dyn_seg_pad_mode', None),
+                pad_frac=self.config.trainer.get('dyn_seg_pad_frac', 0.85),
+                session_turns_path=self.config.trainer.get('dyn_seg_session_turns', None),
+                intercept=self.config.trainer.get('dyn_seg_intercept', False),
+                target=self.config.trainer.get('dyn_seg_target', 'segment'),
+                sent_const=self.config.trainer.get('dyn_seg_sent_const', False))
+
     def _validate_config(self):
         config = self.config
         # number of GPUs total
@@ -1044,6 +1064,10 @@ class RayReMATrainer(object):
         # print(f"\n[VALIDATE] Configuring rollout meta_info with max_num_turns={max_num_turns}")
         if max_num_turns > 1:
             from prompt.math.multi_turn_mamrp import MEMORY_REASONER_PROMPT, MEMORY_EXECUTOR_PROMPT, SINGLE_AGENT_PROMPT
+            if self.config.actor_rollout_ref.rollout.get('memory_topic_time', False):
+                from prompt.math.multi_turn_mamrp import MEMORY_REASONER_TOPIC_PROMPT as MEMORY_REASONER_PROMPT
+            if self.config.actor_rollout_ref.rollout.get('executor_action_space', 'full') == 'insert_skip':
+                from prompt.math.multi_turn_mamrp import MEMORY_EXECUTOR_INSERT_SKIP_PROMPT as MEMORY_EXECUTOR_PROMPT
             from prompt import FINISH_FLAG
             rollout_meta_info = {
                 'agent_roles': ['meta_thinking', 'reasoning'],
@@ -1056,6 +1080,8 @@ class RayReMATrainer(object):
             }
         else:
             from prompt.math.single_turn_mamrp import MEMORY_REASONER_PROMPT, MEMORY_EXECUTOR_PROMPT
+            assert self.config.actor_rollout_ref.rollout.get('executor_action_space', 'full') == 'full', \
+                "executor_action_space=insert_skip is only implemented for max_num_turns > 1"
             rollout_meta_info = {
                 'agent_roles': ['meta_thinking', 'reasoning'],
                 'finish_flag': None,
@@ -1089,6 +1115,8 @@ class RayReMATrainer(object):
             # rollout_meta_info['epoch'] = self.global_steps  # validation epoch
             rollout_meta_info['split'] = 'validation'
             
+            if self.dyn_segmenter is not None:
+                self.dyn_segmenter.apply(test_data)
             test_batch: DataProto = DataProto.from_single_dict(test_data, meta_info=rollout_meta_info)
             # print(f"[VAL BATCH {batch_idx + 1}] test_batch.batch keys: {list(test_batch.batch.keys())}")
             # print(f"[VAL BATCH {batch_idx + 1}] test_batch.non_tensor_batch keys: {list(test_batch.non_tensor_batch.keys())}")
@@ -1388,6 +1416,10 @@ class RayReMATrainer(object):
         # print(f"\n[TEST] Configuring rollout meta_info with max_num_turns={max_num_turns}")
         if max_num_turns > 1:
             from prompt.math.multi_turn_mamrp import MEMORY_REASONER_PROMPT, MEMORY_EXECUTOR_PROMPT, SINGLE_AGENT_PROMPT
+            if self.config.actor_rollout_ref.rollout.get('memory_topic_time', False):
+                from prompt.math.multi_turn_mamrp import MEMORY_REASONER_TOPIC_PROMPT as MEMORY_REASONER_PROMPT
+            if self.config.actor_rollout_ref.rollout.get('executor_action_space', 'full') == 'insert_skip':
+                from prompt.math.multi_turn_mamrp import MEMORY_EXECUTOR_INSERT_SKIP_PROMPT as MEMORY_EXECUTOR_PROMPT
             from prompt import FINISH_FLAG
             rollout_meta_info = {
                 'agent_roles': ['meta_thinking', 'reasoning'],
@@ -1400,6 +1432,8 @@ class RayReMATrainer(object):
             }
         else:
             from prompt.math.single_turn_mamrp import MEMORY_REASONER_PROMPT, MEMORY_EXECUTOR_PROMPT
+            assert self.config.actor_rollout_ref.rollout.get('executor_action_space', 'full') == 'full', \
+                "executor_action_space=insert_skip is only implemented for max_num_turns > 1"
             rollout_meta_info = {
                 'agent_roles': ['meta_thinking', 'reasoning'],
                 'finish_flag': None,
@@ -1417,8 +1451,15 @@ class RayReMATrainer(object):
 
         # print(f"[TEST] Strategy: Check qa_pairs_json for each sample - if non-empty, conversation has ended and will be evaluated")
         total_batches = len(self.test_dataloader)
-        
+        # Resume a cut-off memory-only test run: skip the first REMA_TEST_START_BATCH batches (batch k = chunk k+1 of
+        # every conv), whose snapshots were copied into MEMORY_CACHE_DIR_TEST (vllm_client_test_eval.sh RESUME_TEST_CACHE).
+        start_batch = int(os.environ.get('REMA_TEST_START_BATCH', '0'))
+        if start_batch:
+            print(f"[TEST] resuming: skipping batches 1..{start_batch} of {total_batches}")
+
         for batch_idx, test_data in enumerate(self.test_dataloader):
+            if batch_idx < start_batch:
+                continue
             # print(f"\n{'*'*80}")
             # print(f"TEST BATCH {batch_idx + 1}/{total_batches}")
             # print(f"{'*'*80}")
@@ -1434,6 +1475,8 @@ class RayReMATrainer(object):
             # rollout_meta_info['epoch'] = self.global_steps
             rollout_meta_info['split'] = 'test'
             
+            if self.dyn_segmenter is not None:
+                self.dyn_segmenter.apply(test_data)
             test_batch: DataProto = DataProto.from_single_dict(test_data, meta_info=rollout_meta_info)
             # print(f"[TEST BATCH {batch_idx + 1}] test_batch.batch keys: {list(test_batch.batch.keys())}")
             # print(f"[TEST BATCH {batch_idx + 1}] test_batch.non_tensor_batch keys: {list(test_batch.non_tensor_batch.keys())}")
@@ -2057,6 +2100,10 @@ class RayReMATrainer(object):
         # print(f"\n[FIT] Configuring rollout meta_info with max_num_turns={max_num_turns}")
         if max_num_turns > 1:
             from prompt.math.multi_turn_mamrp import MEMORY_REASONER_PROMPT, MEMORY_EXECUTOR_PROMPT, SINGLE_AGENT_PROMPT
+            if self.config.actor_rollout_ref.rollout.get('memory_topic_time', False):
+                from prompt.math.multi_turn_mamrp import MEMORY_REASONER_TOPIC_PROMPT as MEMORY_REASONER_PROMPT
+            if self.config.actor_rollout_ref.rollout.get('executor_action_space', 'full') == 'insert_skip':
+                from prompt.math.multi_turn_mamrp import MEMORY_EXECUTOR_INSERT_SKIP_PROMPT as MEMORY_EXECUTOR_PROMPT
             from prompt import FINISH_FLAG
             rollout_meta_info = {
                 'agent_roles': ['meta_thinking', 'reasoning'],
@@ -2069,6 +2116,8 @@ class RayReMATrainer(object):
             }
         else:
             from prompt.math.single_turn_mamrp import MEMORY_REASONER_PROMPT, MEMORY_EXECUTOR_PROMPT
+            assert self.config.actor_rollout_ref.rollout.get('executor_action_space', 'full') == 'full', \
+                "executor_action_space=insert_skip is only implemented for max_num_turns > 1"
             from prompt import FINISH_FLAG
             rollout_meta_info = {
                 'agent_roles': ['meta_thinking', 'reasoning'],
@@ -2191,6 +2240,8 @@ class RayReMATrainer(object):
                 # Add some meta_info to be used in rollouts
                 rollout_meta_info['split'] = 'train'
 
+                if self.dyn_segmenter is not None:
+                    self.dyn_segmenter.apply(batch_dict)
                 new_batch: DataProto = DataProto.from_single_dict(batch_dict, meta_info=rollout_meta_info)
                 # print(f"[STEP {self.global_steps}] new_batch.batch keys: {list(new_batch.batch.keys())}")
                 # print(f"[STEP {self.global_steps}] new_batch.non_tensor_batch keys: {list(new_batch.non_tensor_batch.keys())}")
@@ -2849,6 +2900,10 @@ class RayReMATrainer(object):
                             # we must manually re-copy the meta info as slicing loses or proxies it sometimes
                             batch.meta_info = copy.deepcopy(batch.meta_info)
 
+                        if self.dyn_segmenter is not None:
+                            # Fit w on this epoch's fact tokens and re-cut all sessions for validation / next epoch.
+                            with _timer('dyn_seg', timing_raw):
+                                metrics.update(self.dyn_segmenter.update(all_batches, self.tokenizer, self.global_steps))
                         self.accumulated_batches = [] # Clear accumulation
                         evaluated_inner_batches = []
                         # print(f"[STEP {self.global_steps}] Mega-batch size: {len(batch.batch)}")

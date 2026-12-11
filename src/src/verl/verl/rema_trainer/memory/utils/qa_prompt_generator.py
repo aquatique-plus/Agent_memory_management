@@ -7,6 +7,7 @@ memories from two speakers in a conversation.
 
 from typing import List, Dict, Any, Optional, Tuple
 import json
+import os
 from pathlib import Path
 from verl.rema_trainer.memory.memory_core.memory import Memory
 
@@ -129,6 +130,7 @@ def generate_qa_prompt(
     use_similarity: bool = True,
     prompt_template_path: Optional[str] = None,
     return_contents: bool = False,
+    retrieval_query: Optional[str] = None,
 ) -> Tuple[str, List[str], List[str]]:
     """
     Generate the complete prompt for question answering based on memories.
@@ -165,7 +167,7 @@ def generate_qa_prompt(
     speaker_1_memories, speaker_1_dia_ids = format_memories_for_speaker(
         memory=memory,
         speaker_name=speaker_1,
-        query=question,
+        query=retrieval_query or question,  # retrieval_query: e.g. date-normalised question (REMA_QA_TIME_NORMALIZE)
         top_k=top_k_per_speaker,
         similarity_threshold=similarity_threshold,
         use_similarity=use_similarity
@@ -173,7 +175,7 @@ def generate_qa_prompt(
     speaker_2_memories, speaker_2_dia_ids = format_memories_for_speaker(
         memory=memory,
         speaker_name=speaker_2,
-        query=question,
+        query=retrieval_query or question,  # retrieval_query: e.g. date-normalised question (REMA_QA_TIME_NORMALIZE)
         top_k=top_k_per_speaker,
         similarity_threshold=similarity_threshold,
         use_similarity=use_similarity
@@ -199,3 +201,57 @@ def generate_qa_prompt(
         contents = [m["content"] for m in speaker_1_memories + speaker_2_memories]
         return prompt, speaker_1_dia_ids, speaker_2_dia_ids, contents
     return prompt, speaker_1_dia_ids, speaker_2_dia_ids
+
+def generate_qa_prompt_topic_time(
+    memory: Memory,
+    speaker_1: str,
+    speaker_2: str,
+    question: str,
+    k_time: int = 15,
+    k_notime: int = 30,
+    similarity_threshold: float = 0.0,
+    prompt_template_path: Optional[str] = None,
+    return_contents: bool = False,
+    use_time: bool = True,
+    keep_relative_time: Optional[bool] = None,
+):
+    """QA prompt for topic/time memories (memory_core/topic_time.select_entries): questions with an absolute time
+    retrieve among entries whose time overlaps it, top k_time of each of: question vs fact, question vs topic,
+    time-stripped question vs time-stripped fact, time-stripped question vs topic; otherwise top k_notime by topic
+    and by fact (use_time=False: always the latter). Both speakers pooled, then shown per speaker (qa_topic_time.txt) as {"time", "topic", "content"},
+    chronological; content has its relative time phrases replaced by absolute ones (topic_time.render_content)."""
+    from verl.rema_trainer.memory.memory_core.topic_time import select_entries, render_content
+    # keep_relative_time (default: env REMA_QA_KEEP_RELATIVE=1): content keeps "last month" and adds "(May 2023)"
+    # instead of replacing it; uses qa_topic_time_paren.txt, whose CONTEXT says so.
+    if keep_relative_time is None:
+        keep_relative_time = os.getenv("REMA_QA_KEEP_RELATIVE", "0") == "1"
+    if prompt_template_path is None:
+        prompt_template_path = Path(__file__).parent.parent / "prompts" / (
+            "qa_topic_time_paren.txt" if keep_relative_time else "qa_topic_time.txt")
+    cache_key = str(prompt_template_path)
+    if cache_key not in _TEMPLATE_CACHE:
+        with open(prompt_template_path, "r") as f:
+            _TEMPLATE_CACHE[cache_key] = f.read()
+    template = _TEMPLATE_CACHE[cache_key]
+
+    hits, info = select_entries(memory, [speaker_1, speaker_2], question, k_time=k_time, k_notime=k_notime,
+                                min_sim=similarity_threshold, use_time=use_time)
+    per_speaker = {speaker_1: [], speaker_2: []}
+    dia_ids = {speaker_1: [], speaker_2: []}
+    for e, s in sorted(hits, key=lambda h: -h[1]):  # dia_id order = similarity rank
+        for d in e.get("dia_ids", []):
+            if d not in dia_ids[e["speaker"]]:
+                dia_ids[e["speaker"]].append(d)
+    for e, _ in sorted(hits, key=lambda h: ((h[0].get("time_ivs") or [[h[0].get("session_time") or ""]])[0][0],
+                                            _temporal_group_key(h[0].get("session_id")))):
+        per_speaker[e["speaker"]].append({"time": e.get("time") or e.get("session_time"),
+                                          "topic": e.get("topic"), "content": render_content(e, keep_relative=keep_relative_time)})
+    prompt = template.replace("{{speaker_1}}", speaker_1)
+    prompt = prompt.replace("{{speaker_2}}", speaker_2)
+    prompt = prompt.replace("{{speaker_1_memories}}", json.dumps(per_speaker[speaker_1], indent=2))
+    prompt = prompt.replace("{{speaker_2_memories}}", json.dumps(per_speaker[speaker_2], indent=2))
+    prompt = prompt.replace("{{question}}", question)
+    if return_contents:
+        contents = [m["content"] for m in per_speaker[speaker_1] + per_speaker[speaker_2]]
+        return prompt, dia_ids[speaker_1], dia_ids[speaker_2], contents
+    return prompt, dia_ids[speaker_1], dia_ids[speaker_2]

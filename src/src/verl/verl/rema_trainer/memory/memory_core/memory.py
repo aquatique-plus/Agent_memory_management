@@ -185,7 +185,7 @@ class Memory:
     # --------------------------------------------------
     
     def insert(self, sample_id: str, session_id: int, session_time: str, 
-               speaker: str, content: str, dia_id: str) -> Dict[str, any]:
+               speaker: str, content: str, dia_id: str, extra: Optional[Dict[str, any]] = None) -> Dict[str, any]:
         """
         Insert a memory item (LLM-generated summary) with metadata.
         
@@ -196,6 +196,8 @@ class Memory:
             speaker: Name of the speaker
             content: LLM-generated content to save (not raw text from data)
             dia_id: Dialogue ID (e.g., "D3:6") to track source
+            extra: Optional extra fields stored on a NEW entry (e.g. topic / time / time_ivs from topic_time.py);
+                   ignored when the content duplicates an existing entry.
             
         Returns:
             Dict with the inserted turn data including memory_id
@@ -266,6 +268,9 @@ class Memory:
                 "session_time": session_time
             }]
         }
+        if extra:
+            for k, v in extra.items():
+                turn_data.setdefault(k, v)
         
         # Generate and store embedding for the content FIRST (atomic update)
         # If this fails, we haven't modified state yet

@@ -459,10 +459,13 @@ def process_single_conversation(conv, conv_idx, max_session_limit):
     
     # Meta information
     speaker_set = set()
-    for t in turns[:2]:
+    # Scan until two speakers are seen (LongMemEval convs can open with Assistant-only sessions).
+    for t in turns:
         spk = t.get("speaker")
         if spk:
             speaker_set.add(spk)
+        if len(speaker_set) == 2:
+            break
     assert len(speaker_set) == 2, "Chunk must contain at most 2 unique speakers."
     
     # Extract evidence per session for this conversation
@@ -1003,7 +1006,7 @@ def process_locomo10(data_path=INPUT_JSON, output_dir=OUTPUT_DIR):
         print(f"      Conversations: {s['conversations']} ({', '.join(s['conv_ids'])})")
         print(f"      Chunks: {s['chunks']}")
         print(f"      Total QAs: {s['total_qas']}")
-        print(f"      Avg QAs/chunk: {s['total_qas']/s['chunks']:.2f}")
+        print(f"      Avg QAs/chunk: {s['total_qas']/max(s['chunks'], 1):.2f}")  # empty splits (LongMemEval test-only data)
     
     print(f"\n💾 Saved formats:")
     if CREATE_MICRO_TRAIN:
@@ -1036,6 +1039,8 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility")
     parser.add_argument("--segments_file", type=str, default=None, help="segments.json from compute_surprisal.py; adds column segment_bounds_json")
     parser.add_argument("--output_dir", type=str, default=None, help="Output directory for parquet files (default: data/locomo/processed)")
+    parser.add_argument("--input_json", type=str, default=None, help="LoCoMo json to read instead of locomo10.json "
+                        "(e.g. synth_qa/build.py output with synthetic train QAs)")
     args = parser.parse_args()
     
     # Set random seed if provided
@@ -1068,4 +1073,6 @@ if __name__ == "__main__":
     if args.output_dir:
         print(f"🔧 Overriding OUTPUT_DIR with: {output_dir}")
 
-    process_locomo10(output_dir=output_dir)
+    if args.input_json:
+        print(f"🔧 Input json: {args.input_json}")
+    process_locomo10(data_path=args.input_json or INPUT_JSON, output_dir=output_dir)

@@ -347,8 +347,119 @@ class vLLMRollout(BaseRollout):
 
         return DataProto(batch=batch, non_tensor_batch=non_tensor_batch)
 
+    def _executor_allowed_operations(self):
+        """rollout.executor_action_space: full (default, INSERT / UPDATE / DELETE / no-op) or insert_skip
+        (each fact gets INSERT or an explicit SKIP; UPDATE / DELETE fail and lower the format reward)."""
+        space = self.config.get('executor_action_space', 'full') or 'full'
+        if space == 'full':
+            return None
+        if space == 'insert_skip':
+            return {'insert', 'skip'}
+        raise ValueError(f"rollout.executor_action_space={space!r} (expected full / insert_skip)")
+
+    # rollout.memory_time_normalize (default False): every INSERT / UPDATE content gets rule-based relative ->
+    # absolute time appended from the fact's session_time ("last week" -> "last week (the week before 16 June 2023)"),
+    # see rema_trainer/memory/memory_core/time_normalize.py. No LLM call.
+
+    def _extractor_background_mode(self):
+        """rollout.extractor_background: none (default) | prev_turns | memory_topk.
+        prev_turns: the fact extractor also sees the extractor_background_turns dialogue turns right before the
+            window (default 4 = two exchanges), marked as background only (not re-extracted).
+        memory_topk: it sees the extractor_background_topk (default 10) memory-bank entries most similar to the
+            window's turns (one query = the whole window), marked as background only.
+            extractor_background_sim: cosine (default, raw embeddings) | pca_white (per-bank PCA, keep
+            extractor_background_pca_var=0.90 of the variance, coefficients / sqrt(eigenvalue), then cosine).
+        extractor_background_guard (default False): append BG_GUARD_DETAIL (both modes) and BG_GUARD_NO_MERGE
+            (memory_topk) rules after the new turns whenever background is shown."""
+        mode = self.config.get('extractor_background', 'none') or 'none'
+        if mode not in ('none', 'prev_turns', 'memory_topk'):
+            raise ValueError(f"rollout.extractor_background={mode!r} (expected none / prev_turns / memory_topk)")
+        return mode
+
+    @staticmethod
+    def _turns_as_text(turns_data) -> str:
+        return "\n".join(f"{t['speaker']}: {t['text']}" for t in format_turns_for_prompt(turns_data))
+
+    def _window_turns(self, turns_data, current_turn, max_turns, bounds=None):
+        """Window turns of rollout turn `current_turn`; same slicing as generate_fact_prompts."""
+        if isinstance(turns_data, str):
+            turns_data = json.loads(turns_data)
+        if bounds is not None:
+            if current_turn >= len(bounds):
+                return []
+            start_idx, end_idx = bounds[current_turn][:2]
+            pad = bounds[current_turn][2] if len(bounds[current_turn]) > 2 else []
+            return turns_data[start_idx:end_idx] + [p["turn"] for p in pad]
+        chunk_size = (len(turns_data) + max_turns - 1) // max_turns
+        start_idx = current_turn * chunk_size
+        return turns_data[start_idx:min(start_idx + chunk_size, len(turns_data))]
+
+    def memory_background(self, memories: List[Memory], turns, current_turn, max_turns, segment_bounds=None):
+        """Per sample: top-k memory-bank entries for the window (rollout.extractor_background=memory_topk)."""
+        top_k = int(self.config.get('extractor_background_topk', 10))
+        sim = self.config.get('extractor_background_sim', 'cosine') or 'cosine'
+        if sim not in ('cosine', 'pca_white'):
+            raise ValueError(f"rollout.extractor_background_sim={sim!r} (expected cosine / pca_white)")
+        out = []
+        for i, (mem, turns_data) in enumerate(zip(memories, turns)):
+            window = self._window_turns(turns_data, current_turn, max_turns,
+                                        segment_bounds[i] if segment_bounds is not None else None)
+            if mem is None or not window:
+                out.append([])
+                continue
+            query = self._turns_as_text(window)
+            if sim == 'pca_white':
+                out.append(self._pca_white_search(mem, query, top_k,
+                                                  float(self.config.get('extractor_background_pca_var', 0.90))))
+            else:
+                out.append([h for h, _ in mem.search(query, top_k=top_k)])
+        return out
+
+    @staticmethod
+    def _pca_white_search(mem: Memory, query: str, top_k: int, var_frac: float = 0.90):
+        """Top-k bank entries by cosine in the bank's own whitened PCA space: fit PCA on the current bank's
+        embeddings, keep the leading components explaining `var_frac` of the variance, divide coefficients by
+        sqrt(eigenvalue), cosine between query and memories. Banks with < 3 embedded entries fall back to
+        plain cosine (Memory.search)."""
+        items = [m for m in mem.get() if m["memory_id"] in mem._embedding_id_to_idx]
+        if len(items) < 3:
+            return [h for h, _ in mem.search(query, top_k=top_k)]
+        X = mem.embedding_matrix[[mem._embedding_id_to_idx[m["memory_id"]] for m in items]].astype(np.float64)
+        q = np.asarray(mem._get_embedding(query, method=mem.embedding_method), dtype=np.float64)
+        if np.allclose(q, 0):
+            return []
+        mu = X.mean(0)
+        _, S, Vt = np.linalg.svd(X - mu, full_matrices=False)
+        lam = S ** 2 / (len(X) - 1)
+        keep = lam > lam[0] * 1e-10
+        lam, Vt = lam[keep], Vt[keep]
+        k = int(np.searchsorted(np.cumsum(lam) / lam.sum(), var_frac) + 1)
+        W = Vt[:k].T / np.sqrt(lam[:k])                      # (dim, k)
+        A = (X - mu) @ W
+        a = (q - mu) @ W
+        A /= np.maximum(np.linalg.norm(A, axis=1, keepdims=True), 1e-12)
+        a /= max(np.linalg.norm(a), 1e-12)
+        order = np.argsort(-(A @ a))[:top_k]
+        return [items[i] for i in order]
+
+    # rollout.extractor_background_guard=True: extra rules appended after the new turns whenever background is shown.
+    # Trained bgprev dropped details (over-split ~11-word facts); trained bgmem merged several facts with ';'
+    # (72% of bank items) and lost specifics -> single-hop judge -0.03/-0.04 vs orig joint (2026-11-28 analysis).
+    BG_GUARD_DETAIL = (
+        "\nRules for using the background:\n"
+        "- Use the background ONLY to understand who or what the new turns refer to.\n"
+        "- Still extract every fact stated in the new turns, even if the background mentions the same topic.\n"
+        "- Keep the concrete details from the new turns in each fact: names, objects, kinds (e.g. cat vs dog), "
+        "numbers, dates, descriptions and feelings. Do not shorten a fact because the background already covers "
+        "the topic.\n")
+    BG_GUARD_NO_MERGE = (
+        "- The background entries may be long merged summaries. Do NOT imitate their style.\n"
+        "- Each new fact is about ONE speaker and ONE event or attribute, 20 words or fewer, with a single dia_id.\n"
+        "- Never join several facts with ';' or chains of ', and'. Never put two speakers' facts into one fact; "
+        "output them as separate fact objects.\n")
+
     def generate_fact_prompts(self, turns: List[List[Dict[str, str]]], current_turn=-1, max_turns=-1,
-                              segment_bounds=None) -> List[str]:
+                              segment_bounds=None, background_memories=None) -> List[str]:
         """Generate fact extraction prompts for each conversation based on the provided turns.
         Args:
             turns: List of turns data (each turn is a list of dicts with 'speaker' and 'text')
@@ -366,11 +477,15 @@ class vLLMRollout(BaseRollout):
             if isinstance(turns_data, str):
                 turns_data = json.loads(turns_data)
 
+            all_turns = turns_data
+            start_idx = 0
             if current_turn >= 0 and segment_bounds is not None:
                 bounds = segment_bounds[i_sample]
                 if current_turn < len(bounds):
-                    start_idx, end_idx = bounds[current_turn]
-                    turns_data = turns_data[start_idx:end_idx]
+                    start_idx, end_idx = bounds[current_turn][:2]
+                    pad = bounds[current_turn][2] if len(bounds[current_turn]) > 2 else []
+                    # Padded segment (rema_trainer/dyn_segments.py pad_mode): extra turns appended after the slice.
+                    turns_data = turns_data[start_idx:end_idx] + [p["turn"] for p in pad]
                 else:
                     turns_data = []  # sample already finished (the turn loop marks it done)
             elif current_turn >= 0 and max_turns > 0:
@@ -398,6 +513,29 @@ class vLLMRollout(BaseRollout):
             )
             formatted_turns = format_turns_for_prompt(turns_data)
             prompt = prompt.format(turns=formatted_turns)
+            bg_mode = self._extractor_background_mode()
+            if bg_mode == 'prev_turns' and current_turn >= 0 and turns_data:
+                n_bg = int(self.config.get('extractor_background_turns', 4))
+                bg_turns = all_turns[max(0, start_idx - n_bg):start_idx]
+                if bg_turns:
+                    prompt = (
+                        "Background: the conversation right before the new turns. It is given for reference "
+                        "ONLY (it was already processed); do NOT extract facts from it.\n"
+                        f"```\n{format_turns_for_prompt(bg_turns)}\n```\n" + prompt)
+            elif bg_mode == 'memory_topk' and background_memories is not None and turns_data:
+                bg = background_memories[i_sample]
+                if bg:
+                    lines = "\n".join(f"- [{m.get('session_time', '')}] {m.get('speaker', '')}: {m['content']}"
+                                      for m in bg)
+                    prompt = (
+                        "Background: stored memories related to the new turns. They are given for reference "
+                        "ONLY; do NOT extract them again as new facts.\n"
+                        f"```\n{lines}\n```\n" + prompt)
+                    if self.config.get('extractor_background_guard', False):
+                        prompt += self.BG_GUARD_DETAIL + self.BG_GUARD_NO_MERGE
+            if (bg_mode == 'prev_turns' and current_turn >= 0 and turns_data and start_idx > 0
+                    and self.config.get('extractor_background_guard', False)):
+                prompt += self.BG_GUARD_DETAIL
             prompts.append(prompt)
 
         return prompts
@@ -414,7 +552,11 @@ class vLLMRollout(BaseRollout):
             conv_memories: Optional pre-loaded memories (already filtered to unfinished). If None, will load from cache.
         """
         # Initialize ONE shared memory manager (it's stateless, can be reused!)
-        shared_manager = MemoryManager()
+        shared_manager = MemoryManager(allowed_operations=self._executor_allowed_operations(),
+                                       normalize_time=bool(self.config.get('memory_time_normalize', False)),
+                                       topic_time=bool(self.config.get('memory_topic_time', False)),
+                                       topic_time_threshold=float(self.config.get('topic_time_sim_threshold', 0.30)),
+                                       topic_time_sibling_facts=bool(self.config.get('topic_time_sibling_facts', False)))
         
         # Only load memories if not provided
         if conv_memories is None:
@@ -499,7 +641,11 @@ class vLLMRollout(BaseRollout):
         Returns the same (prompts, conv_memories, shared_manager) signature as
         generate_memory_prompts so the turn loop can call either transparently.
         """
-        shared_manager = MemoryManager()
+        shared_manager = MemoryManager(allowed_operations=self._executor_allowed_operations(),
+                                       normalize_time=bool(self.config.get('memory_time_normalize', False)),
+                                       topic_time=bool(self.config.get('memory_topic_time', False)),
+                                       topic_time_threshold=float(self.config.get('topic_time_sim_threshold', 0.30)),
+                                       topic_time_sibling_facts=bool(self.config.get('topic_time_sibling_facts', False)))
 
         if conv_memories is None:
             conv_memories: List[Memory] = []
@@ -761,6 +907,10 @@ class vLLMRollout(BaseRollout):
                         tokenize=False, 
                     ) # + last_round_responses[i][role]
                     
+                    # insert_only: executor rows can exceed prompt+response (no state check) and are cut in
+                    # _build_tensor_dict, losing the last turns' step_ids; they get no gradient, so skip.
+                    if role == agent_roles[1] and self.config.get('insert_only', False):
+                        continue
                     assert step_ids.max() == num_turn - 1 or stop_reasons[num_turn - 1] != 0, \
                         f"{step_ids.max()} != {num_turn - 1} or {stop_reasons[num_turn - 1]} != 0"
 
@@ -971,6 +1121,9 @@ class vLLMRollout(BaseRollout):
                                    "(preprocess with data_preprocess.py --segments_file)")
             segment_bounds = [json.loads(b) if isinstance(b, str) else b
                               for b in prompts.non_tensor_batch['segment_bounds_json']]
+            if prompts.meta_info.get('split') == 'test':
+                # Test never pads tails with other sessions' turns ([start, end, pad] -> [start, end]).
+                segment_bounds = [[list(seg[:2]) for seg in b] for b in segment_bounds]
             too_many = [len(b) for b in segment_bounds if len(b) > max_num_turns]
             if too_many:
                 raise RuntimeError(f"{len(too_many)} samples have more segments ({max(too_many)}) than "
@@ -1039,11 +1192,41 @@ class vLLMRollout(BaseRollout):
                     executor_prompts[idx] = sa_prompts[i]
             else:
                 # Two-agent mode: regenerate fact prompts for the current turn chunk
+                background_memories = None
+                if self._extractor_background_mode() == 'memory_topk':
+                    if conv_memories is None:
+                        # Same snapshot lineage as generate_memory_prompts (previous chunk, or empty for chunk 1);
+                        # passing them on as conv_memories makes generate_memory_prompts reuse them.
+                        _mgr = MemoryManager(allowed_operations=self._executor_allowed_operations())
+                        _load_idx = (prompts.batch["source_rollout_idx"] if "source_rollout_idx" in prompts.batch.keys()
+                                     else prompts.batch["rollout_idx"])
+                        conv_memories = []
+                        for idx in range(batch_size):
+                            chunk_id = prompts.non_tensor_batch["chunk_id"][idx]
+                            if chunk_id > 1:
+                                mem = _mgr.get_snapshot(prompts.non_tensor_batch["sample_id"][idx], chunk_id - 1,
+                                                        prompts.batch["epoch"][idx], prompts.meta_info["split"],
+                                                        _load_idx[idx], snapshot_suffix="")
+                                if mem is None:
+                                    raise Exception(f"No cached memory for conv {prompts.non_tensor_batch['sample_id'][idx]}, "
+                                                    f"chunk {chunk_id - 1}. Required for processing.")
+                            else:
+                                mem = Memory()
+                            conv_memories.append(mem)
+                    background_memories = [[] for _ in range(batch_size)]
+                    bg = self.memory_background([conv_memories[idx] for idx in unfinished_indices],
+                                                [prompts.non_tensor_batch["turns_json"][idx] for idx in unfinished_indices],
+                                                i_turn, max_num_turns,
+                                                [segment_bounds[idx] for idx in unfinished_indices]
+                                                if segment_bounds is not None else None)
+                    for i, idx in enumerate(unfinished_indices):
+                        background_memories[idx] = bg[i]
                 fact_prompts = self.generate_fact_prompts(
                     prompts.non_tensor_batch["turns_json"],
                     current_turn=i_turn,
                     max_turns=max_num_turns,
                     segment_bounds=segment_bounds,
+                    background_memories=background_memories,
                 )
                 fact_prompts = np.array(fact_prompts, dtype=object)
 
@@ -1103,8 +1286,13 @@ class vLLMRollout(BaseRollout):
                 # state length
                 seq_lens = non_trunc_input["attention_mask"].sum(dim=1).tolist()
                 # print(f"  Sequence lengths: min={min(seq_lens)}, max={max(seq_lens)}, prompt_length={self.config.prompt_length}")
-                # if state length is larger than prompt length, the trajectory is terminated 
-                if not all([l <= self.config.prompt_length for l in seq_lens]):
+                # if state length is larger than prompt length, the trajectory is terminated.
+                # insert_only: the executor is rule-based (never sees its state) and its rows get no gradient,
+                # so its state length must not end the trajectory (insert_only_check_executor_state=True restores
+                # the old behaviour, e.g. to compare with runs made before this change).
+                skip_state_check = (role == agent_roles[1] and self.config.get('insert_only', False)
+                                    and not self.config.get('insert_only_check_executor_state', False))
+                if not skip_state_check and not all([l <= self.config.prompt_length for l in seq_lens]):
                     # print(f"  WARNING: Some sequences exceed prompt_length!")
                     # drop the terminated trajectories
                     new_seq_lens = []
@@ -1397,8 +1585,12 @@ class vLLMRollout(BaseRollout):
                     dump_memory_ops(memops_path, _memops_meta(idx), None, None, None, memories[idx], response_text)
                 continue
             
-            # Attach turn metadata
+            # Attach turn metadata (padding turns from the next session carry their own session_id / time)
             turns = json.loads(turns_json[idx])
+            if "segment_bounds_json" in prompt_data.non_tensor_batch:
+                sb = prompt_data.non_tensor_batch["segment_bounds_json"][idx]
+                sb = json.loads(sb) if isinstance(sb, str) else sb
+                turns = turns + [p["turn"] for seg in sb if len(seg) > 2 for p in seg[2]]
             operations = shared_manager.attach_turn_metadata_to_operations(
                 operations, turns, sample_ids[idx]
             )
@@ -1678,7 +1870,8 @@ class vLLMRollout(BaseRollout):
             facts = facts_data.get("facts", []) if facts_data.get("_parse_success", False) else []
             operations = [
                 {"operation": "INSERT", "speaker": fact.get("speaker"), "content": fact.get("fact", ""),
-                 "dia_id": fact.get("dia_id")}
+                 "dia_id": fact.get("dia_id"),
+                 **({"topic": fact.get("topic")} if self.config.get('memory_topic_time', False) else {})}
                 for fact in facts
                 if isinstance(fact, dict) and fact.get("fact")
             ]

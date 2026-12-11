@@ -10,7 +10,7 @@
 # session) and surprisal-based segmentation: src/data/locomo/compute_surprisal.py.
 # Writes src/data/locomo/surprisal/{surprisal,segments}.json (OUT_DIR overrides, e.g. one dir per model).
 # Submit: sbatch scripts/analysis/compute_surprisal.sbatch
-# Overrides (env): MODEL, OUT_DIR, SEG_ARGS (extra args for the segments stage, e.g. "--max_segments 6").
+# Overrides (env): MODEL, OUT_DIR, STAGE, SURP_ARGS (e.g. --save_token_logp), SEG_ARGS (extra args for the segments stage, e.g. "--max_segments 6").
 # Re-segment only (no GPU): python src/data/locomo/compute_surprisal.py --stage segments [...]
 
 set -euo pipefail
@@ -38,4 +38,4 @@ export TOKENIZERS_PARALLELISM=false
 # Pass the local snapshot dir: the hub-name lookup failed offline in job 33680652.
 MODEL_DIR=$(ls -d $HF_HOME/hub/models--${MODEL//\//--}/snapshots/*/ | head -1)
 echo "[surprisal] node=$(hostname) job=$SLURM_JOB_ID model=$MODEL"
-"$CONDA_ENV/bin/python" "$ROOT/src/data/locomo/compute_surprisal.py" --stage all --model "$MODEL_DIR" ${OUT_DIR:+--out_dir "$OUT_DIR"} ${SEG_ARGS:-}
+"$CONDA_ENV/bin/python" "$ROOT/src/data/locomo/compute_surprisal.py" --stage ${STAGE:-all} --model "$MODEL_DIR" ${OUT_DIR:+--out_dir "$OUT_DIR"} ${SURP_ARGS:-} ${SEG_ARGS:-}

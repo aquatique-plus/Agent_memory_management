@@ -230,8 +230,10 @@ NUM_VAL_CONVS=1
 NUM_TEST_CONVS=7
 algorithm=grpo
 num_rollouts=8
-max_prompt_length=16384
-max_response_length=2048
+# Rollout context per agent turn (state prompt / one generation); PPO_MAX_TOKEN_LEN = actor/log-prob tokens per GPU.
+max_prompt_length=${MAX_PROMPT_LENGTH:-16384}
+max_response_length=${MAX_RESPONSE_LENGTH:-2048}
+PPO_MAX_TOKEN_LEN=${PPO_MAX_TOKEN_LEN:-$(((max_prompt_length + max_response_length) * 2))}
 use_kl_loss=True
 kl_loss_coef=0.01
 use_kl_in_reward=False
@@ -310,7 +312,7 @@ set_common_flags() {
         actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=8
         actor_rollout_ref.rollout.tensor_model_parallel_size=1
         actor_rollout_ref.rollout.max_num_batched_tokens=$(((max_prompt_length + max_response_length) * 2))
-        actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$(((max_prompt_length + max_response_length) * 2))
+        actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$PPO_MAX_TOKEN_LEN
         actor_rollout_ref.rollout.max_num_turns=$MAX_NUM_TURNS
         actor_rollout_ref.rollout.n=$num_rollouts
         actor_rollout_ref.rollout.stop_when_truncated=True
@@ -338,7 +340,8 @@ set_common_flags() {
 preprocess() {
     python data/locomo/data_preprocess.py --max_sessions "$1" \
         --train_convs $NUM_TRAIN_CONVS --val_convs $NUM_VAL_CONVS --test_convs $NUM_TEST_CONVS \
-        --seed $DATA_SEED --output_dir "$DATASET_DIR" ${SEGMENTS_FILE:+--segments_file "$SEGMENTS_FILE"}
+        --seed $DATA_SEED --output_dir "$DATASET_DIR" ${SEGMENTS_FILE:+--segments_file "$SEGMENTS_FILE"} \
+        ${INPUT_JSON:+--input_json "$INPUT_JSON"}
 }
 
 for STAGE_SESSIONS in "${STAGES[@]}"; do

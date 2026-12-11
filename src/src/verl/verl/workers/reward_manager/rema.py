@@ -31,7 +31,8 @@ from concurrent.futures import TimeoutError
 from math_verify.errors import TimeoutException
 from verl.rema_trainer.memory.utils.parse_response import extract_answer_from_text
 from verl.rema_trainer.memory.memory_core.memory_manager import MemoryManager
-from verl.rema_trainer.memory.utils.qa_prompt_generator import generate_qa_prompt
+from verl.rema_trainer.memory.utils.qa_prompt_generator import generate_qa_prompt, generate_qa_prompt_topic_time
+from verl.rema_trainer.memory.memory_core.time_normalize import normalize_memory_bank, normalize_question_time
 from verl.rema_trainer.memory.judge_llm import judge_with_llm
 import re
 
@@ -95,6 +96,38 @@ def _reward_speed_config() -> dict:
         "qa_similarity_threshold": _float_env("REMA_REWARD_QA_SIMILARITY_THRESHOLD", 0.1, min_value=0.0, max_value=1.0),
         "score_timeout_s": _int_env("REMA_REWARD_TIMEOUT_S", 3600, min_value=1),
         "show_progress_bar": _bool_env("REMA_REWARD_SHOW_TQDM", True),
+        # QA-time time normalisation (default off): before retrieval, append absolute dates to relative time phrases
+        # in the loaded memory bank (time_normalize.normalize_memory_bank, re-embeds) and rewrite the question's dates
+        # to 'D Month YYYY' for the retrieval query only (the answer prompt keeps the original question).
+        "qa_time_normalize": _bool_env("REMA_QA_TIME_NORMALIZE", False),
+        # QA retrieval mode: "speaker_topk" (default: top qa_top_k_per_speaker per speaker by question vs content) or
+        # "topic_time" (memory_core/topic_time.py, needs rollout.memory_topic_time banks): question with an absolute
+        # time -> entries whose time overlaps, top K_TIME of each of question/stripped question vs fact/stripped
+        # fact/topic (4 rankings); otherwise top K_NOTIME by topic + top K_NOTIME by fact; both speakers pooled.
+        # "topic_fact": as topic_time but never time-filtered (top K_NOTIME by topic + top K_NOTIME by fact for every question).
+        "qa_retrieval": os.getenv("REMA_QA_RETRIEVAL", "speaker_topk"),
+        "qa_topic_time_k_time": _int_env("REMA_QA_TOPIC_TIME_K_TIME", 15, min_value=1),
+        "qa_topic_time_k_notime": _int_env("REMA_QA_TOPIC_TIME_K_NOTIME", 30, min_value=1),
+        # Fact/topic retrieval reward (train split only; 0 = off): per QA with evidence, w_f = sigmoid((peak - CENTER) / TEMP),
+        #   MODE "pref" (default): bonus = LAMBDA * (2 * w_f - 1) * (fact_hit - topic_hit), in [-LAMBDA, LAMBDA]: only the
+        #     peak-dependent preference; 0 whenever fact and topic hit the same evidence (high peak rewards fact-only
+        #     hits and penalises topic-only hits, low peak the reverse);
+        #   MODE "full": bonus = LAMBDA * (w_f * fact_hit + (1 - w_f) * topic_hit) (mostly a plain retrievability reward).
+        # fact_hit /
+        # topic_hit = share of evidence dia_ids in the top K entries by question vs fact / topic (both speakers, no time
+        # filter, sim >= qa_similarity_threshold) and peak = fact top1 - mean(rank 2..10) (topic_time.fact_topic_hits).
+        # The bonus is added to the QA's F1 in the reward aggregates only (sample / per-session / turn-level), never to
+        # the reported F1 metrics.
+        "qa_ft_reward_lambda": _float_env("REMA_FT_REWARD_LAMBDA", 0.0, min_value=0.0),
+        "qa_ft_reward_center": _float_env("REMA_FT_REWARD_PEAK_CENTER", 0.10),
+        "qa_ft_reward_temp": _float_env("REMA_FT_REWARD_PEAK_TEMP", 0.03, min_value=1e-6),
+        "qa_ft_reward_k": _int_env("REMA_FT_REWARD_K", 30, min_value=1),
+        "qa_ft_reward_mode": os.getenv("REMA_FT_REWARD_MODE", "pref").strip().lower(),
+        # Answer-coverage reward (train split only; 0 = off): per QA with evidence, bonus = LAMBDA * coverage, coverage =
+        # share of the gold answer's content words in the retrieved evidence-tagged entries (topic_time.answer_coverage,
+        # same retrieval as the QA prompt; needs qa_retrieval topic_time / topic_fact). Targets facts whose entry is
+        # retrieved but lost the answer detail. Added to the reward like the fact/topic bonus, never to the F1 metrics.
+        "qa_ac_reward_lambda": _float_env("REMA_AC_REWARD_LAMBDA", 0.0, min_value=0.0),
     }
 
 def parse_dia_id(dia_id):
@@ -188,20 +221,62 @@ def process_single_qa(qa_pair, memory, speakers, session_time, reward_cfg=None):
     category = qa_pair.get('category', 0)
 
     # Generate prompt for memory retrieval (to get dia_ids)
-    prompt, speaker_1_dia_ids, speaker_2_dia_ids, retrieved_contents = generate_qa_prompt(memory, speaker_1=speakers[0], speaker_2=speakers[1], 
-                                             question=question, session_time=session_time, 
+    if reward_cfg.get('qa_retrieval') in ('topic_time', 'topic_fact'):
+        prompt, speaker_1_dia_ids, speaker_2_dia_ids, retrieved_contents = generate_qa_prompt_topic_time(
+            memory, speaker_1=speakers[0], speaker_2=speakers[1], question=question,
+            k_time=reward_cfg.get('qa_topic_time_k_time', 15), k_notime=reward_cfg.get('qa_topic_time_k_notime', 30),
+            similarity_threshold=reward_cfg.get('qa_similarity_threshold', 0.0), return_contents=True,
+            use_time=reward_cfg.get('qa_retrieval') == 'topic_time')
+    else:
+      prompt, speaker_1_dia_ids, speaker_2_dia_ids, retrieved_contents = generate_qa_prompt(memory, speaker_1=speakers[0], speaker_2=speakers[1], 
+                                             question=question, session_time=session_time,
+                                             retrieval_query=normalize_question_time(question) if reward_cfg.get('qa_time_normalize') else None,
                                              top_k_per_speaker=reward_cfg.get('qa_top_k_per_speaker', 20),
                                              similarity_threshold=reward_cfg.get('qa_similarity_threshold', 0.0),
                                              use_similarity=True,
                                              return_contents=True)
-    response = judge_with_llm(prompt)
+    # REMA_SKIP_QA=1 (memory-only evals, 2026-12-03): no answer agent; the prediction stays empty and QA is
+    # answered later by an offline replay over the dumped memory banks (scripts/analysis/lme/lme_replay.py).
+    response = "" if os.getenv("REMA_SKIP_QA", "0") == "1" else judge_with_llm(prompt)
     predicted_answer = extract_answer_from_text(response)
 
     # Compute scores
     question_score = compute_f1(predicted_answer, gold_answer)
     bleu_score = compute_bleu(predicted_answer, gold_answer)
-    
+
+    # Fact/topic retrieval reward (locomo_score sets _ft_active on the train split when REMA_FT_REWARD_LAMBDA > 0).
+    ft_bonus, ft_info = 0.0, None
+    if reward_cfg.get('_ft_active'):
+        from verl.rema_trainer.memory.memory_core.topic_time import fact_topic_hits
+        ft_info = fact_topic_hits(memory, list(speakers), question, evidence, k=reward_cfg.get('qa_ft_reward_k', 30),
+                                  min_sim=reward_cfg.get('qa_similarity_threshold', 0.0))
+        if ft_info is not None:
+            z = (ft_info['peak'] - reward_cfg.get('qa_ft_reward_center', 0.10)) / reward_cfg.get('qa_ft_reward_temp', 0.03)
+            w_f = 1.0 / (1.0 + math.exp(-max(-60.0, min(60.0, z))))
+            ft_info['w_fact'] = w_f
+            if reward_cfg.get('qa_ft_reward_mode', 'pref') == 'full':
+                ft_bonus = reward_cfg['qa_ft_reward_lambda'] * (w_f * ft_info['fact_hit'] + (1.0 - w_f) * ft_info['topic_hit'])
+            else:
+                ft_bonus = reward_cfg['qa_ft_reward_lambda'] * (2.0 * w_f - 1.0) * (ft_info['fact_hit'] - ft_info['topic_hit'])
+
+    # Answer-coverage reward (locomo_score sets _ac_active on the train split when REMA_AC_REWARD_LAMBDA > 0).
+    ac_bonus, ac_info = 0.0, None
+    if reward_cfg.get('_ac_active'):
+        from verl.rema_trainer.memory.memory_core.topic_time import answer_coverage
+        ac_info = answer_coverage(memory, [speakers[0], speakers[1]], question, gold_answer, evidence,
+                                  k_time=reward_cfg.get('qa_topic_time_k_time', 15),
+                                  k_notime=reward_cfg.get('qa_topic_time_k_notime', 30),
+                                  min_sim=reward_cfg.get('qa_similarity_threshold', 0.0),
+                                  use_time=reward_cfg.get('qa_retrieval') == 'topic_time')
+        if ac_info is not None:
+            ac_bonus = reward_cfg['qa_ac_reward_lambda'] * ac_info['coverage']
+
     return {
+        'reward_bonus': ft_bonus + ac_bonus,  # added to question_score in the reward aggregates (train only)
+        'ft_bonus': ft_bonus,
+        'ft_info': ft_info,
+        'ac_bonus': ac_bonus,
+        'ac_info': ac_info,
         'question': question,
         'gold_answer': gold_answer,
         'predicted_answer': predicted_answer,
@@ -287,6 +362,23 @@ def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: li
         # print(f"  - Update: {tracking_metrics['memory_update_count']}")
         # print(f"  - Total operations: {tracking_metrics['memory_operation_count']}")
     
+    # QA-time time normalisation (after the compression metrics above, so they are unaffected).
+    if reward_cfg.get('qa_time_normalize') and memory is not None and hasattr(memory, 'memories'):
+        n_tn = normalize_memory_bank(memory)
+        print(f"[LocomoScore] qa_time_normalize conv {conv_id}, chunk {chunk_id}: {n_tn}/{len(memory.memories)} items normalised")
+    if reward_cfg.get('qa_retrieval') in ('topic_time', 'topic_fact') and memory is not None:
+        from verl.rema_trainer.memory.memory_core.topic_time import warm_vectors
+        warm_vectors(memory)
+    if str(split).lower() == 'train' and reward_cfg.get('qa_ft_reward_lambda', 0.0) > 0 and memory is not None:
+        from verl.rema_trainer.memory.memory_core.topic_time import warm_vectors
+        warm_vectors(memory)
+        reward_cfg = {**reward_cfg, '_ft_active': True}
+    if (str(split).lower() == 'train' and reward_cfg.get('qa_ac_reward_lambda', 0.0) > 0 and memory is not None
+            and reward_cfg.get('qa_retrieval') in ('topic_time', 'topic_fact')):
+        from verl.rema_trainer.memory.memory_core.topic_time import warm_vectors
+        warm_vectors(memory)
+        reward_cfg = {**reward_cfg, '_ac_active': True}
+
     # Optionally subsample QAs for faster experimentation.
     max_qa_per_sample = reward_cfg.get('max_qa_per_sample', 0)
     if max_qa_per_sample > 0 and len(qa_pairs) > max_qa_per_sample:
@@ -305,6 +397,9 @@ def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: li
 
     # Compute score for all selected QA pairs and return average
     qa_scores = 0.0
+    f1_pure = 0.0
+    ft_n, ft_sums = 0, {}
+    ac_n, ac_sums = 0, {}
     bleu_scores = 0.0
     num_questions = len(qa_pairs)
     
@@ -450,17 +545,29 @@ def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: li
         if not q_sessions:
             q_sessions.add(session_id)
             
+        reward_q = question_score + result.get('reward_bonus', 0.0)  # F1 (+ fact/topic / answer-coverage bonus, train only) for rewards
         for s in q_sessions:
             if s not in session_f1_scores:
                 session_f1_scores[s] = []
-            session_f1_scores[s].append(question_score)
+            session_f1_scores[s].append(reward_q)
             # Memory contents seen by the QAs behind each session's reward (unretrieved-fact down-weighting).
             retrieved_by_session.setdefault(s, set()).update(result['retrieved_contents'])
         retrieved_all.update(result['retrieved_contents'])
 
-        # Accumulate scores for averaging
-        qa_scores += question_score
+        # Accumulate scores for averaging (qa_scores feeds the reward; category F1 above stays pure F1)
+        qa_scores += reward_q
+        f1_pure += question_score
         bleu_scores += bleu_score
+        if result.get('ft_info'):
+            ft_n += 1
+            for _k in ('fact_hit', 'topic_hit', 'peak', 'w_fact'):
+                ft_sums[_k] = ft_sums.get(_k, 0.0) + result['ft_info'][_k]
+            ft_sums['bonus'] = ft_sums.get('bonus', 0.0) + result['ft_bonus']
+        if result.get('ac_info'):
+            ac_n += 1
+            for _k in ('coverage', 'ev_retrieved'):
+                ac_sums[_k] = ac_sums.get(_k, 0.0) + result['ac_info'][_k]
+            ac_sums['bonus'] = ac_sums.get('bonus', 0.0) + result['ac_bonus']
         
         # print(f"[LocomoScore] Q{qa_idx+1}/{num_questions} [{CATEGORY_NAMES[category]}]: {result['question']}")
         # print(f"[LocomoScore] Gold: {result['gold_answer']}, Predicted: {result['predicted_answer']}, F1: {question_score}, BLEU: {bleu_score}")
@@ -589,6 +696,15 @@ def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: li
     # print(f"[LocomoScore] Average BLEU score: {avg_bleu_score:.3f} ({bleu_scores}/{num_questions})")
     # print(f"[LocomoScore] Session evidence coverage: {evidence_retrieval_coverage:.3f}")
     
+    if ft_n > 0:
+        for _k, _v in ft_sums.items():
+            tracking_metrics[f'ft_reward_{_k}'] = _v / ft_n
+        tracking_metrics['ft_reward_f1_pure'] = f1_pure / num_questions if num_questions > 0 else 0.0
+    if ac_n > 0:
+        for _k, _v in ac_sums.items():
+            tracking_metrics[f'ac_reward_{_k}'] = _v / ac_n
+        tracking_metrics['ac_reward_f1_pure'] = f1_pure / num_questions if num_questions > 0 else 0.0
+
     # Compute average retrieval quality metrics
     if num_questions_with_evidence > 0:
         tracking_metrics['evidence_precision'] = total_evidence_precision / num_questions_with_evidence
@@ -656,7 +772,7 @@ def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: li
         # TODO:: should we do it this way based on what our memory did in turn i, or assign directly to the turn
         # that was responsible for that evidence?? even though it worked on it or not ? 
         for qa_idx, result in enumerate(results):
-            question_score = result['question_score']
+            question_score = result['question_score'] + result.get('reward_bonus', 0.0)  # reward, not metric
             bleu_score = result['bleu_score']
             dia_ids_needed = result['evidence']
             
@@ -1103,6 +1219,13 @@ class ReMARewardManager:
             reward_tensor_map['total_failure_rate'] = torch.tensor(avg_total_failure, dtype=torch.float32)
             reward_tensor_map['memory_token_count'] = torch.tensor(avg_memory_token_count, dtype=torch.float32)
             reward_tensor_map['memory_compression_ratio'] = torch.tensor(avg_compression_ratio, dtype=torch.float32)
+            # Fact/topic retrieval reward diagnostics (train/ft_reward_*; f1_pure = F1 without the bonus).
+            for _k in ('ft_reward_bonus', 'ft_reward_fact_hit', 'ft_reward_topic_hit', 'ft_reward_peak', 'ft_reward_w_fact',
+                       'ft_reward_f1_pure', 'ac_reward_bonus', 'ac_reward_coverage', 'ac_reward_ev_retrieved',
+                       'ac_reward_f1_pure'):
+                _vals = [m[_k] for m in tracking_metrics_list if _k in m]
+                if _vals:
+                    reward_tensor_map[_k] = torch.tensor(sum(_vals) / len(_vals), dtype=torch.float32)
         
         # Compute category statistics for all modes (training, validation, test)
         # For training: metrics are reported per-batch (not accumulated)

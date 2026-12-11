@@ -82,12 +82,16 @@ def compute_surprisal(args):
         logp = torch.log_softmax(logits[:-1], dim=-1).gather(1, x[0, 1:, None])[:, 0]
         nll = (-logp).cpu().tolist()
         surp = [sum(nll[s - 1:e - 1]) for s, e in spans]
+        rec = {}
+        if args.save_token_logp:
+            rec["token_logp"] = [[round(-v, 5) for v in nll[s - 1:e - 1]] for s, e in spans]
         out["sessions"][session_key(sample_id, sid)] = {
             "sample_id": sample_id,
             "session_id": sid,
             "dia_ids": [t.get("dia_id") for t in turns],
             "n_tokens": [e - s for s, e in spans],
             "surprisal": surp,
+            **rec,
         }
         n_fwd += 1
         n_tok += len(ids)
@@ -96,6 +100,33 @@ def compute_surprisal(args):
     path = Path(args.out_dir) / "surprisal.json"
     path.write_text(json.dumps(out, indent=1))
     print(f"[surprisal] {n_fwd} forwards, {n_tok} tokens -> {path}")
+
+
+def token_score(logp, score):
+    """Per-token score for --score.
+    nll: -log p.  half_minus_p: -log(0.5 - p) clipped to [0, 100]; p >= 0.5 (undefined) -> 100.
+    absdist_<c>_cap<M>: -log|c - p| clipped to [0, M]; p == c -> M."""
+    if score == "nll":
+        return -logp
+    p = math.exp(logp)
+    if score == "half_minus_p":
+        return 100.0 if p >= 0.5 else min(100.0, max(0.0, -math.log(0.5 - p)))
+    if score.startswith("absdist_"):
+        c, cap = score[len("absdist_"):].split("_cap")
+        c, cap = float(c), float(cap)
+        d = abs(c - p)
+        return cap if d == 0 else min(cap, max(0.0, -math.log(d)))
+    raise ValueError(score)
+
+
+def apply_score(sess, score):
+    """Replace each session's per-turn surprisal with the sum of token_score over the turn's tokens."""
+    if score == "nll":
+        return
+    for v in sess.values():
+        if "token_logp" not in v:
+            raise SystemExit("--score needs surprisal.json computed with --save_token_logp")
+        v["surprisal"] = [sum(token_score(lp, score) for lp in turn) for turn in v["token_logp"]]
 
 
 def fixed_chunks(n, k):
@@ -127,6 +158,7 @@ def describe(xs):
 def compute_segments(args):
     data = json.loads((Path(args.out_dir) / "surprisal.json").read_text())
     sess = data["sessions"]
+    apply_score(sess, args.score)
     train_ids = set(args.train_ids or TRAIN_IDS)
 
     def chunk_sums(keys):
@@ -141,7 +173,7 @@ def compute_segments(args):
     tau = statistics.mean(chunk_sums(train_keys))
     tau_all = statistics.mean(chunk_sums(list(sess)))
 
-    out = {"model": data["model"], "tau": tau, "tau_all_convs": tau_all,
+    out = {"model": data["model"], "score": args.score, "tau": tau, "tau_all_convs": tau_all,
            "max_num_turns_ref": args.max_num_turns, "min_tail_frac": args.min_tail_frac,
            "max_segments": args.max_segments, "train_ids": sorted(train_ids),
            "max_sessions": args.max_sessions, "segments": {}}
@@ -172,7 +204,7 @@ def compute_segments(args):
     out["stats"]["per_dialogue_turn_surprisal"] = describe(turn_surp)
     out["stats"]["nats_per_token"] = tok_rate
 
-    path = Path(args.out_dir) / "segments.json"
+    path = Path(args.out_dir) / ("segments.json" if args.score == "nll" else f"segments_{args.score}.json")
     path.write_text(json.dumps(out, indent=1))
     print(json.dumps({k: out[k] for k in ("tau", "tau_all_convs")}, indent=1))
     print(json.dumps(out["stats"], indent=1))
@@ -189,6 +221,10 @@ def main():
     p.add_argument("--train_ids", nargs="*", default=None)
     p.add_argument("--min_tail_frac", type=float, default=0.5)
     p.add_argument("--max_segments", type=int, default=8)
+    p.add_argument("--save_token_logp", action="store_true", help="also store per-token log p per turn")
+    p.add_argument("--score", default="nll",
+                   help="per-token score summed per turn: nll | half_minus_p | absdist_<c>_cap<M> "
+                        "(e.g. absdist_0.5_cap100); non-nll needs --save_token_logp")
     args = p.parse_args()
     Path(args.out_dir).mkdir(parents=True, exist_ok=True)
     if args.stage in ("surprisal", "all"):

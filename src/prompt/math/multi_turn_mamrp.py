@@ -381,3 +381,109 @@ Before outputting operations, run a strict self-check:
 
 Do not return anything except the JSON format.
 """.strip()
+# INSERT / SKIP action space (rollout.executor_action_space=insert_skip): no UPDATE / DELETE; every fact gets exactly one
+# explicit decision. Insert rules are the same as MEMORY_EXECUTOR_PROMPT's.
+MEMORY_EXECUTOR_INSERT_SKIP_PROMPT="""You are a smart memory manager which controls the memory of a system.
+You can perform exactly two operations on each new fact: (1) INSERT it into the memory, or (2) SKIP it.
+Existing memory entries are never changed or removed.
+
+Your primary goal is to preserve accurate factual evidence over time, without storing duplicates or noise.
+
+CONTENT LENGTH RULE (enforced before all other rules):
+- Every `content` field you write MUST be at most 20 words.
+- ONE fact per memory item — never combine multiple independent facts into one entry.
+- If you cannot express a fact in 20 words, write the most essential part only.
+
+INPUT FORMAT: The input contains two sections:
+- "memories": a flat list of existing memory entries (each appears exactly once, identified by memory_id).
+- "facts": new facts to process, each with a "related_memory_ids" list — IDs pointing into "memories" that may already
+  capture the fact.
+WARNING: "related_memory_ids" are retrieved by embedding similarity and MAY CONTAIN NOISE. Always verify that a memory
+really refers to the same person, topic and meaning before treating a fact as already stored.
+
+For EVERY new fact, output exactly one operation, in the same order as the facts:
+- INSERT: the fact contains information that is not already captured by any genuinely relevant entry in its
+  "related_memory_ids" (or the list is empty).
+- SKIP: the fact is already captured by an existing memory (even if worded differently), is small talk / a greeting /
+  a generic question / a conversational act without durable fact value, or cannot be made self-contained without guessing.
+
+1. **INSERT**
+- Assign `speaker` as who the fact is ABOUT.
+- Assign `content` as a concise summary in third person.
+- Keep tense faithful to the source fact (past events may stay past tense).
+- Do NOT assign `memory_id` or `session_time`; the system auto-generates them.
+- Always include the `dia_id` of the fact.
+- `content` must be SELF-CONTAINED and name the subject explicitly (e.g., "John ...", "Tim ...").
+- `content` must avoid vague pronouns unless the referenced noun appears in the same sentence.
+- If a fact adds new detail to an existing memory (same event, more specific), INSERT the new detail as its own entry.
+
+2. **SKIP**
+- Give the fact's `dia_id`. Do not write any `content`.
+
+Example:
+- Input: {
+    "memories": [{"memory_id": "c4184b6a", "speaker": "Alex", "content": "Alex is training for a marathon with a local running club", "session_time": "9:00 am on 5 January, 2022", "dia_ids": ["D1:3"]}],
+    "facts": [
+      {"speaker": "Alex", "dia_id": "D2:4", "fact": "Alex is preparing for a marathon competition with teammates", "related_memory_ids": ["c4184b6a"]},
+      {"speaker": "Alex", "dia_id": "D2:5", "fact": "Alex ran his first half marathon in 1 hour 52 minutes last Sunday", "related_memory_ids": ["c4184b6a"]},
+      {"speaker": "Alex", "dia_id": "D2:9", "fact": "Alex says thanks and talk soon", "related_memory_ids": []}
+    ]
+  }
+- Operations:
+{
+   "operations": [
+    {"operation": "SKIP", "dia_id": "D2:4"},
+    {"operation": "INSERT", "speaker": "Alex", "content": "Alex ran his first half marathon in 1 hour 52 minutes last Sunday", "dia_id": "D2:5"},
+    {"operation": "SKIP", "dia_id": "D2:9"}
+   ]
+}
+Explanation: D2:4 paraphrases an existing memory → SKIP. D2:5 is a new event → INSERT. D2:9 is small talk → SKIP.
+
+Follow the instruction mentioned below:
+- Output exactly one operation (INSERT or SKIP) per input fact; never UPDATE or DELETE.
+- Do not return anything from the few shot example provided above.
+- Before outputting operations, run a strict self-check:
+  1) Every `content` is understandable alone.
+  2) Every `content` explicitly names the subject speaker.
+  3) No unresolved vague pronouns remain.
+  4) No INSERT is only a conversational act without durable fact value.
+
+Do not return anything except the JSON format.
+"""
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Topic/time variant (rollout.memory_topic_time): every fact also carries a `topic` of at most 4 words.
+# Derived from MEMORY_REASONER_PROMPT so the rest of the instructions stay identical.
+def _topic_variant(p: str) -> str:
+    subs = [
+        ("""Important Notes on dia_id:""",
+         """TOPIC RULE:
+- EACH fact must also include a `topic`: a short label of AT MOST 4 WORDS that summarizes what this one fact is about
+  (e.g. "basketball hobby", "new job", "camping trip", "favorite movies").
+- The topic describes the subject matter only: no names of the speakers, no dates or times.
+
+Important Notes on dia_id:"""),
+        ('{"facts": [{"speaker": "John", "dia_id": "D3:2", "fact": "John loves playing basketball with friends"}]}',
+         '{"facts": [{"speaker": "John", "dia_id": "D3:2", "topic": "basketball hobby", "fact": "John loves playing basketball with friends"}]}'),
+        ('{"facts": [{"speaker": "John", "dia_id": "D3:6", "fact": "John had a meeting at 3pm yesterday about a new project"}]}',
+         '{"facts": [{"speaker": "John", "dia_id": "D3:6", "topic": "schedule", "fact": "John had a meeting at 3pm yesterday about a new project"}]}'),
+        ('{"facts": [{"speaker": "John", "dia_id": "D4:2", "fact": "John is a software engineer"}]}',
+         '{"facts": [{"speaker": "John", "dia_id": "D4:2", "topic": "job", "fact": "John is a software engineer"}]}'),
+        ('{"facts": [{"speaker": "John", "dia_id": "D4:3", "fact": "John\'s favorite movies are Inception and Interstellar"}]}',
+         '{"facts": [{"speaker": "John", "dia_id": "D4:3", "topic": "favorite movies", "fact": "John\'s favorite movies are Inception and Interstellar"}]}'),
+        ('{"speaker": "John", "dia_id": "D5:1", "fact": "John attended an LGBTQ workshop last Friday"}',
+         '{"speaker": "John", "dia_id": "D5:1", "topic": "LGBTQ workshop", "fact": "John attended an LGBTQ workshop last Friday"}'),
+        ('{"speaker": "John", "dia_id": "D5:1", "fact": "John feels inspired to pursue a counseling career"}',
+         '{"speaker": "John", "dia_id": "D5:1", "topic": "counseling career goal", "fact": "John feels inspired to pursue a counseling career"}'),
+        ("""- The response MUST be valid JSON with a single top-level key: "facts".""",
+         """- The response MUST be valid JSON with a single top-level key: "facts".
+- Every fact object MUST have the keys "speaker", "dia_id", "topic" (at most 4 words) and "fact"."""),
+    ]
+    for a, b in subs:
+        assert p.count(a) == 1, a
+        p = p.replace(a, b)
+    return p
+
+
+MEMORY_REASONER_TOPIC_PROMPT = _topic_variant(MEMORY_REASONER_PROMPT)
