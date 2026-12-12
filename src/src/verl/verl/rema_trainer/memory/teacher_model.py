@@ -20,8 +20,12 @@ import os
 import json
 import hashlib
 import time
-from google import genai
-from google.genai import types
+try:  # Gemini SDK (google-genai) is only needed if a TeacherModel is constructed; training never does
+    from google import genai
+    from google.genai import types
+except ImportError:
+    genai = None
+    types = None
 from typing import List, Dict, Any
 from pathlib import Path
 from filelock import FileLock

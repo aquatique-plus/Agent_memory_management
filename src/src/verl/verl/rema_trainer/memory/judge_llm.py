@@ -3,7 +3,6 @@ import os
 import json
 import hashlib
 import threading
-import google.generativeai as genai
 from together import Together
 from filelock import FileLock
 from typing import List
@@ -28,8 +27,16 @@ TOGETHER_JUDGE_MODEL = os.getenv("TOGETHER_JUDGE_MODEL", "openai/gpt-oss-120b")
 OPENAI_JUDGE_MODEL = os.getenv("OPENAI_JUDGE_MODEL", "gpt-4o-mini")
 # Answer-agent length limits (openai provider). The prompt limit uses vLLM's truncate_prompt_tokens
 # (keeps the last N tokens), so it is only sent to self-hosted vLLM servers, not api.openai.com.
+# 0 disables a limit (upstream Memory-R2 sends neither).
 ANSWER_AGENT_MAX_TOKENS = int(os.getenv("ANSWER_AGENT_MAX_TOKENS", "1024"))
 ANSWER_AGENT_MAX_PROMPT_TOKENS = int(os.getenv("ANSWER_AGENT_MAX_PROMPT_TOKENS", "12288"))
+# Opt-in fixed TOTAL budget (prompt + reasoning + answer, in tokens): max_tokens = total - estimated prompt tokens, so a
+# shorter memory context leaves more room to reason. Prompt tokens are estimated as chars / 3.5 (same rule for every system).
+ANSWER_AGENT_TOTAL_BUDGET = int(os.getenv("ANSWER_AGENT_TOTAL_BUDGET", "0") or 0)
+# Opt-in usage log (jsonl): prompt / completion tokens reported by the server for every answer-agent call.
+ANSWER_AGENT_USAGE_LOG = os.getenv("ANSWER_AGENT_USAGE_LOG", "")
+import threading as _threading
+_USAGE_LOCK = _threading.Lock()
 
 CACHE_DIR = os.getenv("OPENAI_CACHE_DIR", ".")  # Keep same cache dir for compatibility
 MAIN_CACHE_FILE = os.path.join(CACHE_DIR, "judge_cache.json")
@@ -52,6 +59,8 @@ else:
 # Initialize clients based on selected provider
 if JUDGE_PROVIDER == "gemini":
     print("[judge_llm] Using Gemini API")
+    # Imported only here: the training env has google-genai (teacher_model.py), not the legacy google-generativeai SDK.
+    import google.generativeai as genai
     genai.configure(api_key=os.environ["GEMINI_API_KEY"])
     gemini_model = genai.GenerativeModel(GEMINI_JUDGE_MODEL)
     together_clients = None
@@ -107,19 +116,30 @@ def _call_judge_api(prompt: str, attempt: int = 0) -> str:
     if JUDGE_PROVIDER == "openai":
         client_idx = attempt % len(openai_clients)
         client = openai_clients[client_idx]
-        extra_body = None
-        if "api.openai.com" not in str(client.base_url):
-            extra_body = {"truncate_prompt_tokens": ANSWER_AGENT_MAX_PROMPT_TOKENS}
+        limits = {}
+        if ANSWER_AGENT_TOTAL_BUDGET > 0:
+            limits["max_tokens"] = max(256, ANSWER_AGENT_TOTAL_BUDGET - int(len(prompt) / 3.5))
+        elif ANSWER_AGENT_MAX_TOKENS > 0:
+            limits["max_tokens"] = ANSWER_AGENT_MAX_TOKENS
+        if ANSWER_AGENT_MAX_PROMPT_TOKENS > 0 and "api.openai.com" not in str(client.base_url):
+            limits["extra_body"] = {"truncate_prompt_tokens": ANSWER_AGENT_MAX_PROMPT_TOKENS}
         response = client.chat.completions.create(
             model=OPENAI_JUDGE_MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.0,
             top_p=1.0,
-            max_tokens=ANSWER_AGENT_MAX_TOKENS,
-            extra_body=extra_body,
+            **limits,
         )
         msg = response.choices[0].message
         content = msg.content or getattr(msg, "reasoning", None) or ""
+        if ANSWER_AGENT_USAGE_LOG and getattr(response, "usage", None) is not None:
+            import json as _json
+            rec = {"prompt_tokens": response.usage.prompt_tokens, "completion_tokens": response.usage.completion_tokens,
+                   "max_tokens": limits.get("max_tokens"), "finish_reason": response.choices[0].finish_reason,
+                   "empty_content": not bool(msg.content)}
+            with _USAGE_LOCK:
+                with open(ANSWER_AGENT_USAGE_LOG, "a") as _f:
+                    _f.write(_json.dumps(rec) + "\n")
         return content.strip()
 
     raise ValueError(f"Unsupported JUDGE_PROVIDER='{JUDGE_PROVIDER}'")

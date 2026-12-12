@@ -25,6 +25,7 @@ When working with Megatron:
 - After inference, all the parameters that doesn't belong to this pp rank is freed.
 """
 import json
+import os
 import numpy as np
 from typing import Dict, List, Optional, Tuple
 from contextlib import contextmanager
@@ -356,12 +357,19 @@ class vLLMRollout(BaseRollout):
         Returns:
             List of fact extraction prompts for each conversation.
         """
+        # Opt-in input fixes (default off = original prompt):
+        #   REMA_FACT_SESSION_TIME=1   show the session date above the turns (needed to resolve relative times)
+        #   REMA_FACT_CONTEXT_TURNS=k  show the k turns before this window as read-only context
+        show_session_time = os.environ.get('REMA_FACT_SESSION_TIME', '0').strip() == '1'
+        n_context = int(os.environ.get('REMA_FACT_CONTEXT_TURNS', '0') or 0)
         prompts = []
         for turns_data in turns:
             # Parse JSON string if needed
             if isinstance(turns_data, str):
                 turns_data = json.loads(turns_data)
-                
+            all_turns_data = turns_data
+            context_turns = []
+
             if current_turn >= 0 and max_turns > 0:
                 # Divide turns across max_turns iterations if needed
                 total_turns = len(turns_data)
@@ -377,17 +385,33 @@ class vLLMRollout(BaseRollout):
                     # print(f"No turns to process for iteration {current_turn+1}/{max_turns} (all {total_turns} turns already processed)")
                 else:
                     turns_data = turns_data[start_idx:end_idx]
+                    if n_context > 0 and turns_data:
+                        context_turns = all_turns_data[max(0, start_idx - n_context):start_idx]
                     # print(f"Generating fact prompt for iteration {current_turn+1}/{max_turns}, processing turns {start_idx}-{end_idx-1} ({len(turns_data)} turns)")
 
-            prompt = (
-                "Analyze ONLY the following new dialogue turns and extract new stable facts.\n"
-                "The turns are speaker-tagged and already formatted.\n"
-                "New turns:\n"
-                "```\n{turns}\n```"
-            )
-            formatted_turns = format_turns_for_prompt(turns_data)
-            prompt = prompt.format(turns=formatted_turns)
-            prompts.append(prompt)
+            if not (show_session_time or n_context > 0):
+                prompt = (
+                    "Analyze ONLY the following new dialogue turns and extract new stable facts.\n"
+                    "The turns are speaker-tagged and already formatted.\n"
+                    "New turns:\n"
+                    "```\n{turns}\n```"
+                )
+                formatted_turns = format_turns_for_prompt(turns_data)
+                prompt = prompt.format(turns=formatted_turns)
+                prompts.append(prompt)
+                continue
+
+            parts = []
+            session_time = next((t.get('session_time') for t in all_turns_data if t.get('session_time')), None)
+            if show_session_time and session_time:
+                parts.append(f"Session date: {session_time}\n")
+            if context_turns:
+                parts.append("Previous turns (context only, do NOT extract facts from these):\n"
+                             f"```json\n{json.dumps(format_turns_for_prompt(context_turns), ensure_ascii=False)}\n```\n")
+            parts.append("Analyze ONLY the following new dialogue turns and extract new stable facts.\n"
+                         "New turns:\n"
+                         f"```json\n{json.dumps(format_turns_for_prompt(turns_data), indent=1, ensure_ascii=False)}\n```")
+            prompts.append("\n".join(parts))
 
         return prompts
     
@@ -606,10 +630,28 @@ class vLLMRollout(BaseRollout):
         rollout_batch_indices = prompts.batch['rollout_idx'].cpu().numpy().tolist()
         
         snapshot_suffix = prompts.meta_info.get("memory_snapshot_suffix", "")
+        # Opt-in end-of-session consolidation (REMA_CONSOLIDATE=1): drop pure chatter, merge near-duplicates,
+        # before the snapshot is cached, so the reward and the next session both see the consolidated memory.
+        from verl.rema_trainer.memory.memory_core import consolidate as _consolidate
+        from verl.rema_trainer.memory.memory_core import postprocess as _postprocess
+        _do_consolidate = _consolidate.enabled()
         for i in range(len(sample_ids)):
             conv_id = sample_ids[i]
             chunk_id = prompts.non_tensor_batch["chunk_id"][i]
             global_idx = rollout_batch_indices[i]
+            # Opt-in deterministic post-processing (REMA_CAPTION_INJECT / REMA_DATE_NORM), before consolidation.
+            if _postprocess.caption_enabled() or _postprocess.date_enabled():
+                _turns = prompts.non_tensor_batch["turns_json"][i]
+                _turns = json.loads(_turns) if isinstance(_turns, str) else _turns
+                if _postprocess.caption_enabled():
+                    _postprocess.inject_captions(conv_memories[i], _turns, sample_id=conv_id)
+                if _postprocess.date_enabled():
+                    _postprocess.normalize_memory_dates(conv_memories[i], session_id=int(chunk_id))
+            if _do_consolidate:
+                _nd, _nm = _consolidate.consolidate(conv_memories[i], session_id=int(chunk_id))
+                if i == 0:
+                    print(f"[consolidate] conv {conv_id} session {chunk_id}: -{_nd} chatter, -{_nm} merged, "
+                          f"{len(conv_memories[i].memories)} entries")
 
             # print(f"Will save memory snapshot for conv {conv_id}, chunk {chunk_id} at rollout index {global_idx}")
             
@@ -1118,8 +1160,14 @@ class vLLMRollout(BaseRollout):
 
                 # Generate responses for current role
                 # print(f"  Generating responses...")
-                current_outputs, num_gen_tokens, stop_reasons, resp_lens, prompt_lens = self._generate_role_responses(
-                    prompt_proto, tokenizer, response_length, **kwargs)
+                self._use_role_weights(role)
+                if role == agent_roles[1] and self.config.get('insert_only', False):
+                    # Insert-only ablation: the executor is not run; every extracted fact becomes an INSERT.
+                    current_outputs, num_gen_tokens, stop_reasons, resp_lens, prompt_lens = self._insert_all_facts_responses(
+                        [history[idx][-1]['content'] for idx in unfinished_indices], prompt_proto, tokenizer)
+                else:
+                    current_outputs, num_gen_tokens, stop_reasons, resp_lens, prompt_lens = self._generate_role_responses(
+                        prompt_proto, tokenizer, response_length, **kwargs)
                 if not (
                     len(current_outputs) == len(unfinished_indices)
                     and len(num_gen_tokens) == len(unfinished_indices)
@@ -1602,6 +1650,44 @@ class vLLMRollout(BaseRollout):
 
         # return output_text_clean, num_gen_tokens, stop_reasons, resp_lens
         return vllm_output_text, num_gen_tokens, stop_reasons, resp_lens, prompt_lens
+
+    def set_role_weights(self, role_weights, default_weights):
+        """Generate each role in role_weights with its own state dict (HF names), and every other
+        role with default_weights, which must be what vLLM currently holds. Pass None to stop."""
+        self._role_weights = role_weights
+        self._default_weights = default_weights
+        self._loaded_weights = default_weights
+
+    def _use_role_weights(self, role):
+        if getattr(self, '_role_weights', None) is None:
+            return
+        weights = self._role_weights.get(role, self._default_weights)
+        if weights is self._loaded_weights:
+            return
+        model = self.inference_engine.llm_engine.model_executor.driver_worker.worker.model_runner.model
+        model.load_weights(weights.items())
+        # Cached prefixes were computed with the other weights.
+        self.inference_engine.reset_prefix_cache()
+        self._loaded_weights = weights
+
+    def _insert_all_facts_responses(self, facts_responses: List[str], prompt_proto: DataProto, tokenizer):
+        """Executor outputs for insert_only mode: one INSERT per extracted fact, in the same
+        return format as _generate_role_responses."""
+        outputs = []
+        for facts_response in facts_responses:
+            facts_data = extract_llm_json_from_response(facts_response)
+            facts = facts_data.get("facts", []) if facts_data.get("_parse_success", False) else []
+            operations = [
+                {"operation": "INSERT", "speaker": fact.get("speaker"), "content": fact.get("fact", ""),
+                 "dia_id": fact.get("dia_id")}
+                for fact in facts
+                if isinstance(fact, dict) and fact.get("fact")
+            ]
+            outputs.append(json.dumps({"operations": operations}, ensure_ascii=False))
+        num_gen_tokens = [len(tokenizer.encode(o, add_special_tokens=False)) for o in outputs]
+        stop_reasons = ["stop"] * len(outputs)
+        prompt_lens = prompt_proto.batch['attention_mask'].sum(dim=1).tolist()
+        return outputs, num_gen_tokens, stop_reasons, num_gen_tokens, prompt_lens
 
     def _update_history_and_check_finish(
         self,

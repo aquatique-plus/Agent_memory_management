@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from typing import Any, Dict
 
@@ -39,6 +40,14 @@ def extract_llm_json_from_response(response_text: str) -> Dict[str, Any]:
                         json_text = response_text[start_idx:i+1]
                         break
     
+    # REMA_LENIENT_JSON=1: repair a dropped "speaker" key ('{"speaker_26_B", ...' / '{"speaker_7_A": "<fact>"}')
+    # and trailing commas before parsing; same repair as eval_ood/ood_driver.py lenient_json.
+    if json_text and os.environ.get("REMA_LENIENT_JSON", "0") == "1":
+        fix = lambda name: name[0].upper() + name[1:]
+        json_text = re.sub(r'\{\s*"([Ss]peaker_[^"]*)"\s*,', lambda m: '{"speaker": "%s",' % fix(m.group(1)), json_text)
+        json_text = re.sub(r'\{\s*"([Ss]peaker_[^"]*)"\s*:\s*"', lambda m: '{"speaker": "%s", "fact": "' % fix(m.group(1)), json_text)
+        json_text = re.sub(r",\s*([}\]])", r"\1", json_text)
+
     # Parse JSON response
     if json_text:
         try:

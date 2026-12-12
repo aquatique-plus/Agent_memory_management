@@ -308,3 +308,7 @@ Follow the instruction mentioned below:
 
 Do not return anything except the JSON format.
 """.strip()
+
+# Opt-in fidelity prompts (REMA_FACT_PROMPT / REMA_EXEC_PROMPT = v2); no-op when unset.
+from prompt.math.fact_prompts_v2 import apply_overrides as _apply_v2_overrides
+_apply_v2_overrides(globals())

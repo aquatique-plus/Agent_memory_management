@@ -188,11 +188,12 @@ def process_single_qa(qa_pair, memory, speakers, session_time, reward_cfg=None):
     category = qa_pair.get('category', 0)
 
     # Generate prompt for memory retrieval (to get dia_ids)
-    prompt, speaker_1_dia_ids, speaker_2_dia_ids = generate_qa_prompt(memory, speaker_1=speakers[0], speaker_2=speakers[1], 
+    prompt, speaker_1_dia_ids, speaker_2_dia_ids, retrieved_contents = generate_qa_prompt(memory, speaker_1=speakers[0], speaker_2=speakers[1], 
                                              question=question, session_time=session_time, 
                                              top_k_per_speaker=reward_cfg.get('qa_top_k_per_speaker', 20),
                                              similarity_threshold=reward_cfg.get('qa_similarity_threshold', 0.0),
-                                             use_similarity=True)
+                                             use_similarity=True,
+                                             return_contents=True)
     response = judge_with_llm(prompt)
     predicted_answer = extract_answer_from_text(response)
 
@@ -211,11 +212,109 @@ def process_single_qa(qa_pair, memory, speakers, session_time, reward_cfg=None):
         'evidence': evidence,
         'speaker_1_dia_ids': speaker_1_dia_ids,
         'speaker_2_dia_ids': speaker_2_dia_ids,
+        'retrieved_contents': retrieved_contents,
         'prompt': prompt
     }
 
+_FIDELITY_STOP = set("a an the of to in on at for and or is was were be been with by from as it its that this "
+                     "he she they her his their them him i you we my our your".split())
+_PROBE_CACHE: dict = {}
+
+
+def _fidelity_tokens(s) -> set:
+    return {w for w in normalize_text(str(s)).split() if w not in _FIDELITY_STOP}
+
+
+def _load_probes(path: str) -> dict:
+    """Synthetic probes {conv_id: {session_id(str): [{"question", "answer", "dia_id"}]}} (frame-3 reward)."""
+    if path not in _PROBE_CACHE:
+        with open(path) as f:
+            _PROBE_CACHE[path] = json.load(f)
+    return _PROBE_CACHE[path]
+
+
+_QWORDS = {"what", "when", "where", "who", "whom", "whose", "why", "how", "which", "did", "does", "do", "was", "were",
+           "is", "are", "has", "have", "had", "would", "will", "can", "could", "kind", "type", "much", "many", "long"}
+
+
+def _stem(w: str) -> str:
+    return w[:5] if len(w) > 5 else w
+
+
+def _answer_retention(memory, items) -> tuple[float, int]:
+    """Mean fraction of each item's answer tokens found in the memories linked to its evidence dia_ids.
+
+    items: list of (answer, evidence_dia_ids) or (answer, evidence_dia_ids, question). Items whose answer has no
+    content tokens are skipped.
+    REMA_FIDELITY_UNIT=entry (opt-in): for single-turn items with a question, the answer must survive in ONE entry
+    together with the question's anchor words: score = max over linked entries of
+    answer_coverage * (0.5 + 0.5 * anchor_coverage). The default (union over all linked entries) gives full credit
+    to a fact split into fragments, so it never penalized dropping the relation a question asks about.
+    """
+    entry_unit = os.environ.get('REMA_FIDELITY_UNIT', '').strip().lower() == 'entry'
+    scores = []
+    for item in items:
+        answer, evidence = item[0], item[1]
+        question = item[2] if len(item) > 2 else None
+        gold = _fidelity_tokens(answer)
+        if not gold or not evidence:
+            continue
+        ev = set(evidence)
+        linked = [m for m in memory.memories if ev & set(m.get('dia_ids', []))]
+        if entry_unit and question and len(ev) == 1:
+            anchor = {_stem(w) for w in _fidelity_tokens(question) - gold if w not in _QWORDS}
+            best = 0.0
+            for m in linked:
+                mt = _fidelity_tokens(m.get('content', ''))
+                a_cov = len(gold & mt) / len(gold)
+                q_cov = len(anchor & {_stem(w) for w in mt}) / len(anchor) if anchor else 1.0
+                best = max(best, a_cov * (0.5 + 0.5 * q_cov))
+            scores.append(best)
+            continue
+        mem_tokens = set()
+        for m in linked:
+            mem_tokens |= _fidelity_tokens(m.get('content', ''))
+        scores.append(len(gold & mem_tokens) / len(gold))
+    return (sum(scores) / len(scores) if scores else 0.0), len(scores)
+
+
+def _session_fidelity(memory, qa_pairs, conv_id, max_session) -> dict:
+    """Answer retention per session 1..max_session, from gold QAs (frame 2) and, if REMA_PROBE_FILE is set,
+    synthetic probes (frame 3). Returns {source: {session: (score, n)}}; sessions with no items are absent.
+    Each gold QA counts toward every session that holds part of its evidence (same attribution as F1)."""
+    gold_by_s = {}
+    for qa in qa_pairs or []:
+        ans = str(qa.get('answer', ''))
+        if qa.get('category') == 5 or ans.strip().lower() == 'unknown':
+            continue
+        by_s = {}
+        for d in (qa.get('evidence') or []):
+            s_ = parse_dia_id(d)[0]
+            if s_ is not None and s_ <= max_session:
+                by_s.setdefault(s_, []).append(d)
+        for s_, ev in by_s.items():
+            gold_by_s.setdefault(s_, []).append((ans, ev, qa.get('question')))
+    out = {'gold': {}}
+    for s_, items in gold_by_s.items():
+        score, n = _answer_retention(memory, items)
+        if n:
+            out['gold'][s_] = (score, n)
+    probe_file = os.environ.get('REMA_PROBE_FILE', '').strip()
+    if probe_file:
+        cid = str(conv_id) if str(conv_id).startswith('conv-') else f"conv-{conv_id}"
+        conv_probes = _load_probes(probe_file).get(cid, {})
+        out['probe'] = {}
+        for s_ in range(1, max_session + 1):
+            score, n = _answer_retention(memory, [(p['answer'], [p['dia_id']], p.get('question'))
+                                                  for p in conv_probes.get(str(s_), [])])
+            if n:
+                out['probe'][s_] = (score, n)
+    return out
+
+
 def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: list[str], epoch: int, split: str, index: int, session_time: str, session_id: int, session_evidences: list, extra_info: dict=None, mem_op_stats: dict=None, dia_ids_affected_per_turn: list=None, cumulative_session_tokens: int=None, snapshot_suffix: str = "", reward_cfg: dict=None) -> tuple[float, dict]:
     reward_cfg = reward_cfg or _reward_speed_config()
+    all_qa_pairs = qa_pairs  # before QA subsampling; used by the fidelity term
     key = f"{conv_id}_chunk{chunk_id}_epoch{epoch}"
     memory = MemoryManager().get_snapshot(
         sample_id=conv_id,
@@ -262,6 +361,13 @@ def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: li
         compression_threshold_frac = _float_env("REMA_REWARD_COMPRESSION_THRESHOLD_FRAC", 0.7, min_value=0.0, max_value=1.0)
         compression_threshold = compression_threshold_frac * cumulative_session_tokens
         mem_tokens = memory.total_tokens
+        # REMA_PROFILE_EXEMPT=1: PROFILE entries (aggregated per person/topic lists) do not count toward the
+        # compression penalty, so λ does not push the model back to scattered entries (RESULTS.md Plan A2)
+        if os.environ.get("REMA_PROFILE_EXEMPT", "0") == "1":
+            prof = sum(len(memory._tokenize(m["content"])) for m in memory.memories
+                       if m.get("content", "").startswith("PROFILE "))
+            mem_tokens -= prof
+            tracking_metrics['profile_token_count'] = prof
         if mem_tokens <= compression_threshold:
             compression_ratio = 0.0
         else:
@@ -321,6 +427,8 @@ def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: li
     
     # Per-session tracking for dense rewards
     session_f1_scores = {}  # {session_id: [f1_scores]}
+    retrieved_by_session = {}  # {session_id: set of retrieved memory contents}
+    retrieved_all = set()
 
     # Calculate session-level evidence coverage
     # Compare memory's dia_ids_set against session_evidences needed for this session
@@ -450,6 +558,9 @@ def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: li
             if s not in session_f1_scores:
                 session_f1_scores[s] = []
             session_f1_scores[s].append(question_score)
+            # Memory contents seen by the QAs behind each session's reward (unretrieved-fact down-weighting).
+            retrieved_by_session.setdefault(s, set()).update(result['retrieved_contents'])
+        retrieved_all.update(result['retrieved_contents'])
 
         # Accumulate scores for averaging
         qa_scores += question_score
@@ -600,7 +711,7 @@ def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: li
 
         # Detailed per-chunk metrics line — parsed by autonomous loop / scripts to extract MemTok/Comp/MFail aggregates.
         try:
-            print(f"[LocomoScore] conv_id={conv_id} chunk_id={chunk_id} mem_size={tracking_metrics.get('memory_size', 0)} mem_tokens={tracking_metrics.get('memory_token_count', 0)} comp_ratio={tracking_metrics.get('memory_compression_ratio', 0.0):.4f} mfail={tracking_metrics.get('memory_failure_rate', 0.0):.4f} retrieval_fail={tracking_metrics.get('retrieval_failure_rate', 0.0):.4f} total_fail={tracking_metrics.get('total_failure_rate', 0.0):.4f} ev_prec={tracking_metrics.get('evidence_precision', 0.0):.4f} ev_recall={tracking_metrics.get('evidence_recall', 0.0):.4f}")
+            print(f"[LocomoScore] conv_id={conv_id} chunk_id={chunk_id} mem_size={tracking_metrics.get('memory_size', 0)} mem_tokens={tracking_metrics.get('memory_token_count', 0)} comp_ratio={tracking_metrics.get('memory_compression_ratio', 0.0):.4f} mfail={tracking_metrics.get('memory_failure_rate', 0.0):.4f} retrieval_fail={tracking_metrics.get('retrieval_failure_rate', 0.0):.4f} total_fail={tracking_metrics.get('total_failure_rate', 0.0):.4f} ev_prec={tracking_metrics.get('evidence_precision', 0.0):.4f} ev_recall={tracking_metrics.get('evidence_recall', 0.0):.4f} f1={avg_f1_score:.4f} n_q={num_questions}")
         except Exception:
             pass
         
@@ -709,6 +820,9 @@ def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: li
         # print(f"[LocomoScore] No dia_ids_affected_per_turn provided, skipping turn-level reward computation")
         pass
 
+    tracking_metrics['retrieved_contents_by_session'] = retrieved_by_session
+    tracking_metrics['retrieved_contents'] = retrieved_all
+
     memory_info = {
         "key": key,
         "memory": memory,
@@ -723,6 +837,47 @@ def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: li
     per_session_f1 = {}
     for s, scores in session_f1_scores.items():
         per_session_f1[s] = sum(scores) / len(scores) if scores else 0.0
+
+    # Fidelity term (frames 2/3): answer retention of gold QAs or synthetic probes in the memories linked
+    # to their evidence turns, per session (same session attribution as per_session_f1). Always logged on
+    # train; added to each session's reward with weight REMA_FIDELITY_BETA (default 0 = off) from
+    # REMA_FIDELITY_SOURCE (gold | probe).
+    if split == 'train' and memory is not None and session_id is not None:
+        try:
+            fid = _session_fidelity(memory, all_qa_pairs, conv_id, int(session_id))
+            beta = _float_env("REMA_FIDELITY_BETA", 0.0, min_value=0.0)
+            source = os.environ.get("REMA_FIDELITY_SOURCE", "gold").strip().lower()
+            # Budget normalization (REMA_FIDELITY_BUDGET_NORM=1): retention only counts in full while memory is
+            # within the α budget; above it the bonus shrinks by budget / memory, so storing everything stops paying.
+            budget_scale = 1.0
+            if os.environ.get("REMA_FIDELITY_BUDGET_NORM", "0").strip() == "1" and cumulative_session_tokens:
+                budget = _float_env("REMA_REWARD_COMPRESSION_THRESHOLD_FRAC", 0.7, min_value=0.0, max_value=1.0) * cumulative_session_tokens
+                budget_scale = min(1.0, budget / memory.total_tokens) if memory.total_tokens > 0 else 1.0
+            if beta > 0.0:
+                # comma-separated sources (e.g. "gold,probe") are averaged per session over the sources present
+                sources = [x.strip() for x in source.split(',') if x.strip()]
+                for src in sources:
+                    if src not in fid:
+                        raise RuntimeError(f"REMA_FIDELITY_SOURCE={source} but no {src} fidelity (REMA_PROBE_FILE unset?)")
+                # REMA_FIDELITY_SOURCE_WEIGHTS="gold:1,probe:2": weighted average over the sources present (default 1 each)
+                w = {k.strip(): float(v) for k, v in (x.split(':') for x in
+                     os.environ.get("REMA_FIDELITY_SOURCE_WEIGHTS", "").split(',') if ':' in x)}
+                for s_ in set().union(*(fid[src].keys() for src in sources)):
+                    pres = [src for src in sources if s_ in fid[src]]
+                    wsum = sum(w.get(src, 1.0) for src in pres)
+                    val = sum(w.get(src, 1.0) * fid[src][s_][0] for src in pres) / wsum if wsum > 0 else 0.0
+                    per_session_f1[s_] = per_session_f1.get(s_, 0.0) + beta * budget_scale * val
+            summary = []
+            for k, per_s in fid.items():
+                n_tot = sum(n for _, n in per_s.values())
+                mean = sum(sc * n for sc, n in per_s.values()) / n_tot if n_tot else 0.0
+                tracking_metrics[f'fidelity_{k}'] = mean
+                summary.append(f"{k}={mean:.4f} n_{k}={n_tot} cur_{k}={per_s.get(int(session_id), (0.0, 0))[0]:.4f}")
+            print(f"[Fidelity] conv_id={conv_id} chunk_id={chunk_id} session={session_id} {' '.join(summary)} beta={beta} source={source} budget_scale={budget_scale:.3f}")
+        except RuntimeError:
+            raise
+        except Exception as e:
+            print(f"[Fidelity] failed for conv={conv_id} chunk={chunk_id}: {e}")
 
     # Cache is never used, since we always get new stuff due to (generation, retrieval, ... ) randomness
     # Force merge cache before returning (critical for ProcessPool workers)
@@ -1252,4 +1407,10 @@ class ReMARewardManager:
         # print("="*80)
         # print("REWARD MANAGER __call__ COMPLETED")
         # print("="*80 + "\n")
+        # Per data row: ({session_id: retrieved contents}, all retrieved contents); read by the trainer
+        # for unretrieved-fact down-weighting.
+        self.last_retrieved_contents = [
+            (m.get('retrieved_contents_by_session', {}), m.get('retrieved_contents', set()))
+            for m in tracking_metrics_list
+        ]
         return reward_tensor_map
