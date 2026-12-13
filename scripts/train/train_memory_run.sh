@@ -218,7 +218,7 @@ if [ "$FAST_EXPERIMENT" = "1" ]; then
     export REMA_REWARD_SAME_QAS_ACROSS_ROLLOUTS=${REMA_REWARD_SAME_QAS_ACROSS_ROLLOUTS:-1}
     export REMA_REWARD_QA_SAMPLE_SEED=${REMA_REWARD_QA_SAMPLE_SEED:-12345}
     export REMA_REWARD_MAX_OUTER_WORKERS=${REMA_REWARD_MAX_OUTER_WORKERS:-8}
-    export REMA_REWARD_MAX_INNER_WORKERS=${REMA_REWARD_MAX_INNER_WORKERS:-4}
+    export REMA_REWARD_MAX_INNER_WORKERS=${REMA_REWARD_MAX_INNER_WORKERS:-16}
     export REMA_REWARD_TIMEOUT_S=${REMA_REWARD_TIMEOUT_S:-600}
 fi
 
@@ -253,6 +253,8 @@ set_common_flags() {
         data.shuffle=False
         actor_rollout_ref.model.path=$CURRENT_MODEL_PATH
         actor_rollout_ref.model.use_remove_padding=True
+        actor_rollout_ref.rollout.enforce_eager=${ENFORCE_EAGER:-False}
+        actor_rollout_ref.rollout.free_cache_engine=${FREE_CACHE_ENGINE:-False}
         actor_rollout_ref.actor.use_dynamic_bsz=True
         actor_rollout_ref.actor.use_kl_loss=$use_kl_loss
         actor_rollout_ref.actor.kl_loss_coef=$kl_loss_coef
