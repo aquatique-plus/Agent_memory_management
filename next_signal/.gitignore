@@ -1,0 +1,8 @@
+cache
+logs
+wandb
+outputs
+__pycache__
+*.pyc
+judge_cache_*
+.src_git_upstream
