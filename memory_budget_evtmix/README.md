@@ -43,6 +43,44 @@ options from side experiments that are not in the paper (warm-up and UPDATE/DELE
 down-weighting of unretrieved facts, answer-agent token budget). They are off unless their flag is set.
 `answer_agent_timeshare.py` and `teacher_model.py` have small compatibility fixes.
 
+## Hyperparameters
+
+Shared by every training run (`scripts/train_memory_run.sh`, `scripts/train_arm.sbatch`):
+
+| Hyperparameter | Value |
+|---|---|
+| Base model (memory manager) | Qwen2.5-7B-Instruct |
+| Algorithm | GRPO, 8 rollouts per conversation |
+| Learning rate | 2e-6 (constant) |
+| Training steps | 10, on the 8-session curriculum |
+| Train / val / test conversations | 2 / 1 / 7 (LoCoMo) |
+| PPO epochs per step | 2 |
+| PPO mini-batch / micro-batch per GPU | 32 / 8 |
+| Clip ratio | 0.2 |
+| KL loss | low-variance KL, coefficient 0.01 (no KL in the reward) |
+| Max prompt / response length | 16,384 / 2,048 tokens |
+| Memory-manager turns | 4 in training, 6 at test |
+| QA sampled per reward | 16 (inner sessions), 64 (final session), fixed seed 12345 |
+| Data seed | 2843377488; rollout seeds 0, 1, 2 for repeated cells |
+| Hardware | 2× H200 per run; answer agent GPT-OSS-120B (vLLM) |
+
+Method-specific values:
+
+| Hyperparameter | Value |
+|---|---|
+| Budget threshold α | swept 0.15–0.50; final 0.30 |
+| Penalty weight λ | swept 0–4; final 1.0 |
+| Fidelity weight β (EVT, EVT-mix) | 0.5 |
+| Fidelity sources and weights (EVT-mix) | gold QA : probes = 1 : 2, per memory entry |
+| Context turns given to write-in | 3 |
+
+**Selection process.** All shared values were kept fixed from the Memory-R2 training recipe, so that runs differ only
+in the method under study. α and λ were chosen by a grid sweep (14 cells, 1–3 seeds each, table above): each run was
+tested at step 10 on the 7 held-out conversations, collapsed runs (empty bank) were excluded, and we picked the cell
+with the smallest memory bank whose F1 stayed close to the insert-only reference (α 0.30, λ 1: 5,892 tokens, F1 46.6
+vs 6,596 tokens, F1 48.3). Smaller α or larger λ shrank the bank further but lost more F1. EVT-mix was then trained at
+this (α, λ), and the EVT and EVT-mix variants were compared on LoCoMo, MSC and MemBench.
+
 ## Setup
 
 ```bash
