@@ -13,7 +13,6 @@
 # limitations under the License.
 
 from importlib.metadata import version, PackageNotFoundError
-from packaging.version import Version
 
 ###
 # [SUPPORT AMD:]
@@ -42,10 +41,7 @@ else:
     package_version = get_version(package_name)
 ###
 
-if package_version is None:
-    raise PackageNotFoundError("vllm is required for the vLLM rollout backend")
-
-if Version(package_version) <= Version("0.6.3"):
+if package_version <= '0.6.3':
     vllm_mode = 'customized'
     from .vllm_rollout import vLLMRollout
     from .fire_vllm_rollout import FIREvLLMRollout

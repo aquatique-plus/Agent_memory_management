@@ -83,23 +83,13 @@ class TaskRunner:
         pprint(OmegaConf.to_container(config, resolve=True))  # resolve=True will eval symbol values
         OmegaConf.resolve(config)
 
-        # Load the role-specific tokenizers used by the multi-agent rollout.
-        meta_model_path = copy_to_local(
-            config.algorithm.switch_agent.model_paths[0]
-        )
-        reasoning_model_path = copy_to_local(
-            config.algorithm.switch_agent.model_paths[1]
-        )
+        # download the checkpoint from hdfs
+        local_path = copy_to_local(config.actor_rollout_ref.model.path)
 
         # instantiate tokenizer
         from verl.utils import hf_tokenizer, hf_processor
-        meta_tokenizer = hf_tokenizer(meta_model_path)
-        reasoning_tokenizer = hf_tokenizer(reasoning_model_path)
-        processor = hf_processor(meta_model_path, use_fast=True)  # used for multimodal LLM, could be none
-        role_tokenizers = {
-            "meta_thinking": meta_tokenizer,
-            "reasoning": reasoning_tokenizer,
-        }
+        tokenizer = hf_tokenizer(local_path)
+        processor = hf_processor(local_path, use_fast=True)  # used for multimodal LLM, could be none
 
         # define worker classes
         if config.actor_rollout_ref.actor.strategy == 'fsdp':
@@ -130,15 +120,9 @@ class TaskRunner:
 
         agent0_pool_id = 'agent0_global_pool'
         agent1_pool_id = 'agent1_global_pool'
-        # GPUs per agent pool; null -> n_gpus_per_node (old symmetric layout)
-        agent0_n_gpus = config.trainer.get("agent0_n_gpus") or config.trainer.n_gpus_per_node
-        agent1_n_gpus = config.trainer.get("agent1_n_gpus") or config.trainer.n_gpus_per_node
-        visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-        print(f"[layout] agent0 (fact extractor) GPUs={agent0_n_gpus}, agent1 (memory manager) GPUs={agent1_n_gpus}, "
-              f"CUDA_VISIBLE_DEVICES={visible}")
         resource_pool_spec = {
-            agent0_pool_id: [agent0_n_gpus] * config.trainer.nnodes,
-            agent1_pool_id: [agent1_n_gpus] * config.trainer.nnodes,
+            agent0_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
+            agent1_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
         }
         mapping = {
             Role.Agent0_ActorRollout: agent0_pool_id,
@@ -169,30 +153,21 @@ class TaskRunner:
             raise NotImplementedError(f"Reward manager {reward_manager_name} is not implemented")
 
         compute_score = get_custom_reward_fn(config)
-        reward_fn = reward_manager_cls(
-            tokenizer=reasoning_tokenizer,
-            num_examine=1,
-            compute_score=compute_score,
-        )
+        reward_fn = reward_manager_cls(tokenizer=tokenizer, num_examine=1, compute_score=compute_score)
 
         # Note that we always use function-based RM for validation
-        val_reward_fn = reward_manager_cls(
-            tokenizer=reasoning_tokenizer,
-            num_examine=1,
-            compute_score=compute_score,
-        )
+        val_reward_fn = reward_manager_cls(tokenizer=tokenizer, num_examine=1, compute_score=compute_score)
 
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=mapping)
 
         trainer = RayReMASeparatedTrainer(config=config,
-                                tokenizer=reasoning_tokenizer,
+                                tokenizer=tokenizer,
                                 processor=processor,
                                 role_worker_mapping=role_worker_mapping,
                                 resource_pool_manager=resource_pool_manager,
                                 ray_worker_group_cls=ray_worker_group_cls,
                                 reward_fn=reward_fn,
-                                val_reward_fn=val_reward_fn,
-                                role_tokenizers=role_tokenizers)
+                                val_reward_fn=val_reward_fn)
         trainer.init_workers()
         trainer.fit()
 

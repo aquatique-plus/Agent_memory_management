@@ -106,12 +106,6 @@ class FSDPVLLMShardingManager(BaseShardingManager):
             log_gpu_memory_usage("After sync model weights in sharding manager", logger=logger)
             del params
         else:
-            # state_dict() temporarily unshards the FSDP model; those blocks stay in
-            # PyTorch's cache, which vLLM's own (cumem) allocator cannot reuse.
-            # Release them before vLLM re-maps its weights, otherwise wake_up OOMs
-            # when the GPU is shared (e.g. with the gpt-oss answer server).
-            torch.cuda.empty_cache()
-            log_gpu_memory_usage("[sharding] before vLLM wake_up(weights)", logger=None)
             if "tags" in inspect.signature(self.inference_engine.wake_up).parameters:
                 self.inference_engine.wake_up(tags=["weights"])
             else:

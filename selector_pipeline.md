@@ -1,11 +1,11 @@
 # Selector pipeline (next_signal)
 
-This branch (`selector_whole_pipeline`) holds the whole selector pipeline: the selector pipeline that decides which sessions get local rerolls in Memory-R2 Stage 2, and how the `next_signal` run was produced.
+This branch (`selector_whole_pipeline`) holds the code of the whole selector pipeline in `code/`. This document explains the pipeline, which decides which sessions get local rerolls in Memory-R2 Stage 2, and how the `next_signal` run was produced.
 
 The code comes from Bouchet: `/nfs/roberts/project/cpsc4880/cpsc4880_hw627/memory-r2-next` (a copy of `memory-r2-merge` plus the `signal` mode, extra training questions and related changes).
-The repository root mirrors that checkout: `src/` is its Memory-R2 / verl code (including the changes the selector needs), and `selector_pipeline/` and the run scripts sit next to it. `analysis/` and `scripts/` come from `main`.
+All of that checkout is in `code/`: `code/src/` is its Memory-R2 / verl code (including the changes the selector needs), with `code/selector_pipeline/` and the run scripts next to it. The top-level `src/`, `analysis/` and `scripts/` are unchanged from `main`.
 
-Not uploaded: `logs/`, `outputs/`, `wandb/`, `cache/`, `judge_cache_*.json`, `.scratch/`, `__pycache__/`, data, checkpoints and models. They stay on Bouchet scratch (paths at the end).
+Not included: `logs/`, `outputs/`, `wandb/`, `cache/`, `judge_cache_*.json`, `.scratch/`, `__pycache__/`, data, checkpoints and models. They stay on Bouchet scratch (paths at the end).
 
 ---
 
@@ -84,7 +84,7 @@ Gains, V and signals are measured and logged in every mode for comparison; only 
 
 ## 3. Files
 
-### `selector_pipeline/`
+### `code/selector_pipeline/`
 
 | File | Purpose |
 |---|---|
@@ -102,7 +102,7 @@ Gains, V and signals are measured and logged in every mode for comparison; only 
 | `tests/` | Unit tests (allocation, lp, signals, merge, qa_dump, date_normalizer, …) |
 | `README.md` | Description of the older hierarchical selector |
 
-### Scripts in the repository root
+### Scripts in `code/`
 
 | File | Purpose |
 |---|---|
@@ -118,7 +118,7 @@ Gains, V and signals are measured and logged in every mode for comparison; only 
 | `run_merge.sh`, `run_full*.sh`, `run_smoke_tiny*.sh`, `bash_eval.sh` | Entry points of the previous generation (merge_vu / merge_random) and smoke tests |
 | `run_tests.sh` | Unit tests |
 
-### Selector-related changes in `src/` (relative to upstream Memory-R2)
+### Selector-related changes in `code/src/` (relative to upstream Memory-R2)
 
 - `verl/workers/reward_manager/rema.py`: keeps per-question scores (`REMA_KEEP_QA_SCORES`, `take_qa_scores`), so the k rerolls use the same questions.
 - `verl/rema_separated_trainer/{config/ppo_trainer.yaml, ppo/ray_trainer.py, ppo/multi_agent_rollout.py}`: `trainer.selector_stage2.*` config and hooks.
@@ -134,6 +134,7 @@ Gains, V and signals are measured and logged in every mode for comparison; only 
 Submitted with `run_next.sh`, equivalent to:
 
 ```bash
+cd code
 MODE=signal RUN=next_signal ./run_next.sh
 ```
 
@@ -155,6 +156,7 @@ MODE=signal RUN=next_signal ./run_next.sh
 Other uses of `run_next.sh`:
 
 ```bash
+cd code
 DRY=1 MODE=signal ./run_next.sh            # print the sbatch command, submit nothing
 MODE=random CHECK=8 ./run_next.sh          # 8 iterations of random first, then check_reroll.py
 SMOKE=1 MODE=signal ./run_next.sh          # 1 iteration on tiny data
@@ -169,6 +171,7 @@ Comparison arms use the same script: `MODE=random`, `MODE=lp`, `MODE=ts` (`next_
 ## 5. Evaluation
 
 ```bash
+cd code
 sbatch run_eval_merge.sbatch <tag> ...     # tag = base / <mode>:<step> etc., see the comment at the top of the script
 ```
 
@@ -195,5 +198,6 @@ All absolute paths in the scripts point to Bouchet. On another machine, change `
 ## 7. Tests
 
 ```bash
+cd code
 python3 -m unittest discover -s selector_pipeline/tests -v
 ```

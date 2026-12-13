@@ -19,7 +19,6 @@ import itertools
 from typing import Dict, Iterable, Tuple
 
 import torch
-import torch.utils.checkpoint
 from torch import nn
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
@@ -35,29 +34,6 @@ import verl.utils.torch_functional as verl_F
 from flash_attn.bert_padding import pad_input, unpad_input, rearrange, index_first_axis
 
 __all__ = ['DataParallelPPOActor']
-
-
-def _entropy_low_mem(logits: torch.Tensor, chunk_size: int = 1024) -> torch.Tensor:
-    """entropy_from_logits over the last dim, without keeping vocab-sized intermediates.
-
-    entropy_from_logits builds fp32 softmax / product tensors of shape (tokens, vocab)
-    (~0.6 GB per 1k tokens for Qwen's 152k vocab) and autograd keeps them for backward.
-    Here each chunk is checkpointed: only the logits are kept, and the softmax is
-    recomputed per chunk in backward. Same values and gradients.
-    """
-    flat = logits.reshape(-1, logits.shape[-1])
-    use_ckpt = torch.is_grad_enabled() and flat.requires_grad
-    outs = []
-    for start in range(0, flat.shape[0], chunk_size):
-        piece = flat[start:start + chunk_size]
-        if use_ckpt:
-            outs.append(torch.utils.checkpoint.checkpoint(verl_F.entropy_from_logits, piece,
-                                                          use_reentrant=False))
-        else:
-            outs.append(verl_F.entropy_from_logits(piece))
-    if not outs:
-        return flat.new_zeros(logits.shape[:-1], dtype=torch.float32)
-    return torch.cat(outs, dim=0).view(logits.shape[:-1])
 
 
 class DataParallelReMAPPOActor(BasePPOActor):
@@ -77,17 +53,12 @@ class DataParallelReMAPPOActor(BasePPOActor):
         self.ulysses_sequence_parallel_size = self.config.ulysses_sequence_parallel_size
         self.use_ulysses_sp = self.ulysses_sequence_parallel_size > 1
 
-        # Set by the FSDP worker when optimizer offload is on: move Adam states to
-        # GPU just for optimizer.step() and back to CPU right after.
-        self.optimizer_state_to_gpu = None
-        self.optimizer_state_to_cpu = None
-
         self.compute_entropy_from_logits = (
             torch.compile(verl_F.entropy_from_logits, dynamic=True)
             if self.config.get('use_torch_compile', True)  #  use torch compile by default
             else verl_F.entropy_from_logits)
 
-    def _forward_micro_batch(self, micro_batch, temperature, calculate_entropy=True) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _forward_micro_batch(self, micro_batch, temperature) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Returns: 
             entropy: # (bs, labels_len)
@@ -190,29 +161,16 @@ class DataParallelReMAPPOActor(BasePPOActor):
                 log_probs = full_log_probs.squeeze(-1)  # (bsz, response_length)
 
             else:  # not using rmpad and no ulysses sp
-                # Only labelled positions (labels != -100) enter the loss. Full-vocab
-                # logits for every position of a ~17k-token conversation cost ~10 GB
-                # (fp32), plus 2-3x that for entropy, so compute them only where a
-                # label exists and scatter back; other positions stay 0 (masked anyway).
-                keep = (labels != -100).any(dim=0).nonzero(as_tuple=True)[0]
-                if keep.numel() == 0:
-                    keep = torch.tensor([seqlen - 1], device=labels.device)
                 output = self.actor_module(input_ids=input_ids,
                                            attention_mask=attention_mask,
                                            position_ids=position_ids,
                                            **multi_modal_inputs,
-                                           use_cache=False,  # prevent model thinks we are generating
-                                           logits_to_keep=keep)
-                logits = output.logits  # (bsz, n_keep, vocab_size)
+                                           use_cache=False)  # prevent model thinks we are generating
+                logits = output.logits
                 logits.div_(temperature)
-                kept_log_probs = logprobs_from_logits(logits, labels[:, keep])
-                log_probs = torch.zeros((batch_size, seqlen), dtype=kept_log_probs.dtype,
-                                        device=kept_log_probs.device).index_copy(1, keep, kept_log_probs)
-                entropy = None
-                if calculate_entropy:
-                    kept_entropy = _entropy_low_mem(logits)  # (bsz, n_keep)
-                    entropy = torch.zeros((batch_size, seqlen), dtype=kept_entropy.dtype,
-                                          device=kept_entropy.device).index_copy(1, keep, kept_entropy)
+                # logits = logits[:, -response_length - 1:-1, :]  # (bsz, response_length, vocab_size)
+                log_probs = logprobs_from_logits(logits, labels)
+                entropy = verl_F.entropy_from_logits(logits)  # (bsz, labels_len)
 
             return entropy, log_probs
 
@@ -223,11 +181,7 @@ class DataParallelReMAPPOActor(BasePPOActor):
             grad_norm = self.actor_module.clip_grad_norm_(max_norm=self.config.grad_clip)
         else:
             grad_norm = torch.nn.utils.clip_grad_norm_(self.actor_module.parameters(), max_norm=self.config.grad_clip)
-        if self.optimizer_state_to_gpu is not None:
-            self.optimizer_state_to_gpu()
         self.actor_optimizer.step()
-        if self.optimizer_state_to_cpu is not None:
-            self.optimizer_state_to_cpu()
         return grad_norm
     
     def compute_log_prob(self, data: DataProto) -> Dict[str, torch.Tensor]:
@@ -295,9 +249,7 @@ class DataParallelReMAPPOActor(BasePPOActor):
                 micro_batch = {**micro_batch.batch, **micro_batch.non_tensor_batch}
 
             with torch.no_grad():
-                # entropy is not used here; skipping it saves several GB per micro batch
-                _, log_probs = self._forward_micro_batch(micro_batch, temperature=temperature,
-                                                         calculate_entropy=False)
+                _, log_probs = self._forward_micro_batch(micro_batch, temperature=temperature)
             log_probs_lst.append(log_probs)
         log_probs = torch.concat(log_probs_lst, dim=0)
 

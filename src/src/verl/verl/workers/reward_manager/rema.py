@@ -13,10 +13,8 @@
 # limitations under the License.
 
 from functools import partial
-import hashlib
 import json
 import random
-import threading
 import math
 import os
 from collections import Counter
@@ -28,14 +26,13 @@ from tqdm import tqdm
 from verl import DataProto
 from verl.utils.reward_score import _default_compute_score
 import torch
-import numpy as np
 from pebble import ThreadPool
 from concurrent.futures import TimeoutError
 from math_verify.errors import TimeoutException
 from verl.rema_trainer.memory.utils.parse_response import extract_answer_from_text
 from verl.rema_trainer.memory.memory_core.memory_manager import MemoryManager
 from verl.rema_trainer.memory.utils.qa_prompt_generator import generate_qa_prompt
-from verl.rema_trainer.memory.judge_llm import answer_with_llm
+from verl.rema_trainer.memory.judge_llm import judge_with_llm
 import re
 
 
@@ -177,102 +174,6 @@ def compute_bleu(prediction, truth):
         bp = 0.0
     return bp * precision
 
-def _scalar_session_id(value) -> int:
-    if isinstance(value, torch.Tensor):
-        value = value.item()
-    elif isinstance(value, np.ndarray):
-        value = value.reshape(-1)[0].item()
-    return int(value)
-
-
-# ---- per-question scores ------------------------------------------------
-# Kept only when REMA_KEEP_QA_SCORES=1. Scoring runs in threads of one process,
-# so the trainer can read the scores back with take_qa_scores().
-# REMA_QA_SCORE_LOG=<file.jsonl> also appends them to disk.
-_QA_SCORES: dict = {}
-_QA_SCORES_LOCK = threading.Lock()
-
-
-def _qa_score_key(conv_id, chunk_id, epoch, index, snapshot_suffix):
-    return (str(conv_id), int(chunk_id), int(epoch), int(index), str(snapshot_suffix or ""))
-
-
-def qa_identity(qa_pair: dict) -> str:
-    """Stable id of a question (independent of order, process and subset)."""
-    text = json.dumps(
-        [qa_pair.get("question"), str(qa_pair.get("answer")), qa_pair.get("evidence")],
-        ensure_ascii=False,
-    )
-    return hashlib.md5(text.encode("utf-8")).hexdigest()[:12]
-
-
-def _record_qa_scores(qa_pairs, results, conv_id, chunk_id, epoch, index, session_id, split, snapshot_suffix):
-    if os.environ.get("REMA_KEEP_QA_SCORES", "0") != "1":
-        return
-    rows = []
-    for qa_pair, result in zip(qa_pairs, results):
-        sessions = sorted({
-            s for s, _ in (parse_dia_id(e) for e in (qa_pair.get("evidence") or [])) if s is not None
-        })
-        rows.append({
-            "qa_id": qa_identity(qa_pair),
-            "f1": float(result["question_score"]),
-            "category": qa_pair.get("category", 0),
-            # same rule as per_session_f1: no parsable evidence -> current session
-            "sessions": sessions or [int(session_id)],
-            "updates_shown": str(result.get("prompt", "")).count('"last_updated":'),
-        })
-    key = _qa_score_key(conv_id, chunk_id, epoch, index, snapshot_suffix)
-    with _QA_SCORES_LOCK:
-        _QA_SCORES[key] = rows
-        path = os.environ.get("REMA_QA_SCORE_LOG")
-        if path:
-            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-            with open(path, "a", encoding="utf-8") as handle:
-                handle.write(json.dumps({
-                    "conv_id": key[0], "chunk_id": key[1], "epoch": key[2], "index": key[3],
-                    "suffix": key[4], "session_id": int(session_id), "split": str(split), "qa": rows,
-                }) + "\n")
-            # one full prompt per scored memory, to be read by a person
-            if results:
-                shown = max(results, key=lambda r: str(r.get("prompt", "")).count('"last_updated":'))
-                with open(path + ".prompts", "a", encoding="utf-8") as handle:
-                    handle.write(json.dumps({
-                        "conv_id": key[0], "session_id": int(session_id),
-                        **{k: shown.get(k) for k in ("question", "gold_answer", "response", "question_score", "prompt")},
-                    }) + "\n")
-
-
-def take_qa_scores(conv_id, chunk_id, epoch, index, snapshot_suffix=""):
-    """Return and forget the per-question scores of one scored memory."""
-    key = _qa_score_key(conv_id, chunk_id, epoch, index, snapshot_suffix)
-    with _QA_SCORES_LOCK:
-        if key not in _QA_SCORES:
-            raise KeyError(f"no per-question scores for {key}; is REMA_KEEP_QA_SCORES=1 set?")
-        return _QA_SCORES.pop(key)
-
-
-def filter_qas_for_session(qa_pairs: list, session_id: int) -> list:
-    """QAs that contribute to per_session_f1[session_id] in locomo_score.
-
-    Mirrors locomo_score exactly: a QA counts for every session parsed from its
-    evidence dia_ids, or for the current session when none parses. Answering
-    only these leaves per_session_f1[session_id] unchanged (each QA is answered
-    independently with temperature 0); other outputs (acc, other sessions) then
-    cover the subset only, so callers must not use them.
-    """
-    kept = []
-    for qa_pair in qa_pairs:
-        q_sessions = set()
-        for ev_id in (qa_pair.get('evidence', None) or []):
-            s, _ = parse_dia_id(ev_id)
-            if s is not None:
-                q_sessions.add(s)
-        if not q_sessions or session_id in q_sessions:
-            kept.append(qa_pair)
-    return kept
-
-
 def compute_score_fn(compute_score, params):
     # data_source, response, ground_truth, extra_info = params
     qa_pairs, conv_id, chunk_id, speakers, epoch, split, index, session_time, session_id, session_evidences, extra_info, mem_op_stats, dia_ids_affected_per_turn, cumulative_session_tokens, snapshot_suffix = params
@@ -292,7 +193,7 @@ def process_single_qa(qa_pair, memory, speakers, session_time, reward_cfg=None):
                                              top_k_per_speaker=reward_cfg.get('qa_top_k_per_speaker', 20),
                                              similarity_threshold=reward_cfg.get('qa_similarity_threshold', 0.0),
                                              use_similarity=True)
-    response = answer_with_llm(prompt)  # answer agent (F1-scored), not the LLM judge
+    response = judge_with_llm(prompt)
     predicted_answer = extract_answer_from_text(response)
 
     # Compute scores
@@ -454,10 +355,6 @@ def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: li
                            for qa_pair in qa_pairs]
                 results = [future.result() for future in futures]
     
-    _record_qa_scores(
-        qa_pairs, results, conv_id, chunk_id, epoch, index, session_id, split, snapshot_suffix
-    )
-
     # Optional per-QA dump for post-hoc LLM-judge scoring (REMA_DUMP_QA=1).
     # Layout: $REMA_QA_DUMP_DIR/$REMA_RUN_NAME/$split/step_unknown/convconv-<c>_chunk<k>_epoch<e>_idx<i>.jsonl
     # Schema matches scripts/.../score_locomo_qa_dumps.py expectations.
@@ -515,11 +412,6 @@ def locomo_score(qa_pairs: list[dict], conv_id: int, chunk_id: int, speakers: li
                             'evidence': _to_native(_r.get('evidence')),
                             'f1': float(_r.get('question_score', 0.0)),
                             'bleu': float(_r.get('bleu_score', 0.0)),
-                            # dia ids of the memories the answer agent was shown (top-k per speaker, by rank)
-                            'retrieved_dia_ids': {
-                                'speaker_1': _to_native(_r.get('speaker_1_dia_ids')),
-                                'speaker_2': _to_native(_r.get('speaker_2_dia_ids')),
-                            },
                         }
                         _f.write(json.dumps(_rec, ensure_ascii=False) + '\n')
             except Exception as _e:
@@ -953,27 +845,9 @@ class ReMARewardManager:
         phase_compute_score = partial(locomo_score, reward_cfg=phase_cfg)
         
         # print(f"\n[RewardManager] Preparing parameters for score computation...")
-        # Rows tagged qa_session_only=True (intermediate local-replay sessions) only
-        # answer the QAs behind per_session_f1[session_id]; skipped when a QA cap
-        # is active, since subsampling would then pick a different subset.
-        session_only_allowed = phase_cfg.get('max_qa_per_sample', 0) <= 0
-        session_only_flags = data.non_tensor_batch.get('qa_session_only', None)
-
-        def _row_qa_pairs(i):
-            qa_pairs = json.loads(data[i].non_tensor_batch['qa_pairs_json'])
-            if (
-                session_only_allowed
-                and session_only_flags is not None
-                and bool(session_only_flags[i])
-            ):
-                qa_pairs = filter_qas_for_session(
-                    qa_pairs, _scalar_session_id(data[i].non_tensor_batch['session_id'])
-                )
-            return qa_pairs
-
         params = [
             (
-             _row_qa_pairs(i),
+             json.loads(data[i].non_tensor_batch['qa_pairs_json']),
              data[i].non_tensor_batch['sample_id'],
              data[i].non_tensor_batch['chunk_id'],
              data[i].non_tensor_batch['speakers'],
