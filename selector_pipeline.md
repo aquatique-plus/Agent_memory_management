@@ -1,199 +1,200 @@
-# Selector pipeline（next_signal）
+# Selector pipeline (next_signal)
 
-本文档说明 `next_signal/` 下的代码：Memory-R2 Stage 2 里“选哪些 session 做局部重练（reroll）”的 selector pipeline，以及 `next_signal` 这个 run 是怎么跑出来的。
+This document describes the code under `next_signal/`: the selector pipeline that decides which sessions get local rerolls in Memory-R2 Stage 2, and how the `next_signal` run was produced.
 
-代码来自 Bouchet：`/nfs/roberts/project/cpsc4880/cpsc4880_hw627/memory-r2-next`（`memory-r2-merge` 的一个拷贝，加上 `signal` 模式、额外训练题等改动）。
-`next_signal/src/` 是这份 checkout 自带的 Memory-R2 / verl 代码，包含 selector 需要的改动。它和仓库根目录的 `src/` 是**两份独立的代码**，根目录的 `src/` 没有改动。
+The code comes from Bouchet: `/nfs/roberts/project/cpsc4880/cpsc4880_hw627/memory-r2-next` (a copy of `memory-r2-merge` plus the `signal` mode, extra training questions and related changes).
+`next_signal/src/` is the Memory-R2 / verl code of that checkout, including the changes the selector needs. It is **separate** from the repository's top-level `src/`, which is unchanged.
 
-没有上传的内容：`logs/`、`outputs/`、`wandb/`、`cache/`、`judge_cache_*.json`、`.scratch/`、`__pycache__/`，以及数据、checkpoint、模型。这些都还在 Bouchet scratch 上（路径见文末）。
+Not uploaded: `logs/`, `outputs/`, `wandb/`, `cache/`, `judge_cache_*.json`, `.scratch/`, `__pycache__/`, data, checkpoints and models. They stay on Bouchet scratch (paths at the end).
 
 ---
 
-## 1. 整体流程
+## 1. Overview
 
-每个 iteration（一个 epoch）做下面几件事：
+Each iteration (one epoch):
 
 ```
-训练对话 (LoCoMo, 16 sessions/对话)
+training conversations (LoCoMo, 16 sessions each)
         │
         ▼
-① global rollout：每段对话跑 GLOBAL_N=8 条完整 pathway（16 个 session 依次写记忆）
-   fact extractor (hf_fixed, 冻结) → memory manager (hf_fixed, PPO 训练) → 记忆
-   answer agent (gpt-oss-120b, 冻结) 在每个 session 结束时答题 → 逐题 F1
+① global rollout: GLOBAL_N=8 complete pathways per conversation (16 sessions written to memory in order)
+   fact extractor (hf_fixed, frozen) → memory manager (hf_fixed, PPO) → memory
+   answer agent (gpt-oss-120b, frozen) answers after every session → per-question F1
         │
         ▼
-② SessionAllocator.select()：每段对话选 SESSIONS=8 个 session 做 reroll
-   (mode = random / v / vu / lp / ts / signal；next_signal 用 signal)
+② SessionAllocator.select(): pick SESSIONS=8 sessions per conversation to reroll
+   (mode = random / v / vu / lp / ts / signal; next_signal uses signal)
         │
         ▼
-③ reroll_sessions()：每个被选中的 (对话, session) 从同一份 pre-session 记忆快照出发，
-   采样重跑 k=4 次（不 greedy），立即在当时可见的全部题上打分（不重放后面的 session）
-   reward_b = 0.7 × QA(本 session 的题) + 0.3 × QA(之前 session 的题) − 组均值
+③ reroll_sessions(): each chosen (conversation, session) is regenerated k=4 times from the
+   SAME pre-session memory snapshot (sampled, never greedy) and scored at once on all questions
+   available at that session (the later sessions are not replayed)
+   reward_b = 0.7 × QA(this session's questions) + 0.3 × QA(earlier sessions' questions) − group mean
         │
         ▼
-④ observe_signal()：记录每个 reroll 组的 learning signal = 4 个 branch 原始 reward 的标准差
+④ observe_signal(): learning signal of each reroll group = std of its 4 raw branch rewards
         │
         ▼
-⑤ memory manager 用 global + local 轨迹做一次 PPO (reinforce_plus_plus) 更新
-⑥ 保存 selector.json，写一行 selector_metrics.jsonl
+⑤ one PPO (reinforce_plus_plus) update of the memory manager on global + local trajectories
+⑥ save selector.json, append one line to selector_metrics.jsonl
 ```
 
-角色：
+Roles:
 
-| 角色 | 模型 | 是否训练 |
+| Role | Model | Trained |
 |---|---|---|
-| fact extractor（`meta_thinking`） | `hf_fixed` | 否，只做 vLLM 推理 |
-| memory manager（`reasoning`） | `hf_fixed`（同一个初始化，独立权重） | 是，PPO |
-| answer agent（训练时的 QA reward，F1） | `gpt-oss-120b`，vLLM server | 否 |
-| LLM judge（只用于评测） | `gpt-4o-mini` | 否 |
-| 测试时的 answer agent | `aa_grpo`（以及 `_ansoss` 结果里的 gpt-oss） | 否 |
+| fact extractor (`meta_thinking`) | `hf_fixed` | no, vLLM inference only |
+| memory manager (`reasoning`) | `hf_fixed` (same init, separate weights) | yes, PPO |
+| answer agent (training QA reward, F1) | `gpt-oss-120b` via vLLM server | no |
+| LLM judge (evaluation only) | `gpt-4o-mini` | no |
+| answer agent at test time | `aa_grpo` (gpt-oss for the `_ansoss` results) | no |
 
 ---
 
-## 2. Session allocation（核心：`selector_pipeline/allocation.py`）
+## 2. Session allocation (core: `selector_pipeline/allocation.py`)
 
-`SessionAllocator` 为所有对照实验提供同一套接口：
+`SessionAllocator` is one interface for every comparison arm:
 
 ```
 p(session) = (1 − exploration) · softmax(score / temperature) + exploration / N
 ```
 
-在每段对话内部不放回地抽 `sessions_per_conversation` 个 session。除 `random` 之外的模式，每个 session 都要先被抽到一次，才会有 session 被抽第二次。
+`sessions_per_conversation` sessions are drawn without replacement inside each conversation. In every mode except `random`, each session is drawn once before any session is drawn twice.
 
 | mode | score |
 |---|---|
-| `random` | 全部为 0，即均匀抽 |
-| `v` | z(V)：可复现的方差（见 `signals.py`） |
-| `vu` | z(V)·n/(n+1) + z(U 去掉位置趋势) |
-| `lp` | learning progress：z(G)·m/(m+1) + U 先验（随 n 衰减）+ UCB 探索项 |
-| `ts` | 对 gain 做 Thompson sampling，带收缩先验 |
-| **`signal`** | **最近 `signal_window`=3 次 reroll signal 的均值 / 本对话所有 session 的平均 signal + explore·√(ln(N+1)/(n+1))** |
+| `random` | 0 for all sessions (uniform) |
+| `v` | z(V): reproducible variance (see `signals.py`) |
+| `vu` | z(V)·n/(n+1) + z(U with the position trend removed) |
+| `lp` | learning progress: z(G)·m/(m+1) + U prior (fades with n) + UCB exploration bonus |
+| `ts` | Thompson sampling on the gains, with a shrinkage prior |
+| **`signal`** | **mean of the last `signal_window`=3 reroll signals / mean signal of the conversation's sessions + explore·√(ln(N+1)/(n+1))** |
 
-**signal 模式**（next_signal 用的就是这个）：
+**signal mode** (used by next_signal):
 
-- 一次 reroll 的 signal = 该组 k 个 branch **原始** reward 的标准差（`observe_signal`）。GRPO 这一组的梯度和它成正比：归一化后的 advantage 会把这个量藏起来，所以要用原始 reward。如果一组 branch 的分数全部相同，就没有梯度。
-- 思路和 SEC / DUMP 一样：信号是即时的，不用像 `lp` 那样等下一轮的分数才能算 gain。
-- n 是这个 session 被 reroll 的次数，N 是本对话的 reroll 总次数。UCB 项让很少被抽到的 session 还有机会。
-- 一段对话的 counts 在整段抽完后才更新，所以同一轮里后面几次抽样的 UCB 项不受前面几次影响。
-- 默认参数：`exploration=0.2`，`temperature=1.0`，`explore_bonus=0.5`，`signal_window=3`。
+- The signal of a reroll is the standard deviation of the group's k **raw** branch rewards (`observe_signal`). The GRPO gradient of the group scales with it. Normalized advantages hide this scale, so the raw rewards are used. A group whose branches all score the same gives no gradient.
+- Same idea as SEC / DUMP: the signal is available immediately, with no need to wait for the next iteration's scores (unlike the gains of `lp`).
+- n is the number of times the session was rerolled, N the number of rerolls in the conversation. The UCB term gives rarely drawn sessions another chance.
+- Counts are updated only after the whole conversation has been drawn, so the UCB bonus of later draws in an iteration does not depend on earlier draws of the same iteration.
+- Defaults: `exploration=0.2`, `temperature=1.0`, `explore_bonus=0.5`, `signal_window=3`.
 
-不论哪个模式，gain、V 和 signal 都会算出来写进日志，方便对比；只有对应的那个模式会拿它来打分。状态按 (conversation, session) 存，不只按 session 编号。`allocation.py` 和 `signals.py` 不 import torch 或 verl，可以单独测试。
+Gains, V and signals are measured and logged in every mode for comparison; only the corresponding mode scores by them. State is keyed by (conversation, session), never by session number alone. `allocation.py` and `signals.py` import neither torch nor verl, so they can be tested on their own.
 
 ---
 
-## 3. 文件说明
+## 3. Files
 
 ### `next_signal/selector_pipeline/`
 
-| 文件 | 作用 |
+| File | Purpose |
 |---|---|
-| `allocation.py` | `SessionAllocator`（上面各个模式）、`branch_reward`、`split_scores` 等 |
-| `allocation_rollout.py` | `reroll_sessions()`：从同一份快照采样重跑 k 次并立即打分（不重放后缀） |
-| `separated_trainer.py` | 把 selector / allocator 接进 verl 的 separated PPO trainer：global rollout → 选择 → reroll → 加 reward → PPO 更新 → 写 checkpoint 和 metrics |
-| `signals.py` | V（不同题之间 branch 分数的协方差）和 U（“改变 / 推进旧事实”的事实占比，去掉位置趋势） |
-| `update_labels.py` | 用本地 answer server 给训练 session 打 U 标签（每个 run 只打一次，会复用 `merge_vu` 的 `u_labels.json`） |
-| `selector.py`、`pipeline.py`、`train.py` | 旧的可学习层级 selector（线性 softmax + REINFORCE）。不开 allocation 时用它；`train.py` 是可以 mock 的编排 harness |
-| `_pipeline_orig.py`、`notes/scheme_v1_old_selector.md` | 旧方案留档 |
-| `prepare_locomo16_stage2.py` | 从 `locomo10.json` 生成 16-session 的 Stage 2 数据（`processed_stage2`） |
-| `gen_extra_qa.py`、`build_extra_data.py` | 用 gpt-oss 给训练对话出额外题（优先出“改变 / 推进旧事实”的题，并逐题校验），再生成 `processed_stage2_extra`；val 和 test 不变 |
-| `show_progress.py` | 查看训练进度 |
-| `eval/convert_ckpt.py` | FSDP checkpoint 转 HF 格式，用于评测 |
-| `tests/` | 单元测试（allocation、lp、signals、merge、qa_dump、date_normalizer 等） |
-| `README.md` | 旧的层级 selector 的说明 |
+| `allocation.py` | `SessionAllocator` (all modes above), `branch_reward`, `split_scores`, … |
+| `allocation_rollout.py` | `reroll_sessions()`: k sampled reruns from one snapshot, scored at once (no suffix replay) |
+| `separated_trainer.py` | Connects the selector / allocator to verl's separated PPO trainer: global rollout → selection → reroll → rewards → PPO update → checkpoint and metrics |
+| `signals.py` | V (covariance of branch scores between different questions) and U (share of facts that change or advance an earlier fact, position trend removed) |
+| `update_labels.py` | U labels of the training sessions from the local answer server (once per run; reuses `merge_vu`'s `u_labels.json`) |
+| `selector.py`, `pipeline.py`, `train.py` | The older learnable hierarchical selector (linear softmax + REINFORCE), used when allocation is off; `train.py` is a mockable orchestration harness |
+| `_pipeline_orig.py`, `notes/scheme_v1_old_selector.md` | Archive of the older scheme |
+| `prepare_locomo16_stage2.py` | Builds the 16-session Stage 2 data (`processed_stage2`) from `locomo10.json` |
+| `gen_extra_qa.py`, `build_extra_data.py` | Extra training questions written by gpt-oss (priority on facts that change or advance an earlier fact, each one verified), then `processed_stage2_extra`; val and test unchanged |
+| `show_progress.py` | Training progress |
+| `eval/convert_ckpt.py` | FSDP checkpoint → HF, for evaluation |
+| `tests/` | Unit tests (allocation, lp, signals, merge, qa_dump, date_normalizer, …) |
+| `README.md` | Description of the older hierarchical selector |
 
-### `next_signal/` 根目录脚本
+### Scripts in `next_signal/`
 
-| 文件 | 作用 |
+| File | Purpose |
 |---|---|
-| `run_next.sh` | **next_* 系列实验的入口**（`MODE=signal` 即 next_signal），拼好参数后 `sbatch run_h200.sbatch` |
-| `run_h200.sbatch` | Slurm 作业：设环境和端口，调用 `bash.sh` |
-| `bash.sh` | 启动 gpt-oss answer server（`rema-gptoss` env），再在 `rema` env 里启动 trainer |
-| `start_answer_server.sh` / `stop_answer_server.sh` | 单独启停 answer server |
-| `gen_extra.sbatch` | 生成额外训练题的数据集 |
-| `run_eval_merge.sbatch` | 在 held-out test 上评测（7 段对话 × 16 session，719 题，greedy） |
-| `check_reroll.py` | 实验前的第 0 步：reroll 有没有带来 gain？session 之间有没有差异？（含 placebo 对照） |
-| `check_run.py`、`CHECKLIST.md` | 边跑边查：逐项检查改动是否生效 |
-| `compare_runs.py` | 对比两个 run |
-| `run_merge.sh`、`run_full*.sh`、`run_smoke_tiny*.sh`、`bash_eval.sh` | 前一代（merge_vu / merge_random）和 smoke test 的入口 |
-| `run_tests.sh` | 跑单元测试 |
+| `run_next.sh` | **Entry point of the next_\* experiments** (`MODE=signal` is next_signal); builds the overrides and runs `sbatch run_h200.sbatch` |
+| `run_h200.sbatch` | Slurm job: environment and ports, then `bash.sh` |
+| `bash.sh` | Starts the gpt-oss answer server (`rema-gptoss` env), then the trainer in the `rema` env |
+| `start_answer_server.sh` / `stop_answer_server.sh` | Start / stop the answer server on its own |
+| `gen_extra.sbatch` | Builds the extra-question dataset |
+| `run_eval_merge.sbatch` | Held-out test evaluation (7 conversations × 16 sessions, 719 questions, greedy) |
+| `check_reroll.py` | Step 0 before the experiment: does a reroll help, and do sessions differ? (with a placebo check) |
+| `check_run.py`, `CHECKLIST.md` | Checks while a run is going: is each change actually in effect? |
+| `compare_runs.py` | Compares two runs |
+| `run_merge.sh`, `run_full*.sh`, `run_smoke_tiny*.sh`, `bash_eval.sh` | Entry points of the previous generation (merge_vu / merge_random) and smoke tests |
+| `run_tests.sh` | Unit tests |
 
-### `next_signal/src/` 里和 selector 相关的改动（对比 Memory-R2 原版）
+### Selector-related changes in `next_signal/src/` (relative to upstream Memory-R2)
 
-- `verl/workers/reward_manager/rema.py`：保存逐题分数（`REMA_KEEP_QA_SCORES`，`take_qa_scores`），保证 k 次 reroll 用同一套题。
-- `verl/rema_separated_trainer/{config/ppo_trainer.yaml, ppo/ray_trainer.py, ppo/multi_agent_rollout.py}`：`trainer.selector_stage2.*` 配置和接入点。
-- `rema_trainer/memory/utils/date_normalizer.py`：用代码把相对日期换算成绝对日期（`REMA_DATE_NORMALIZE`）。
-- `rema_trainer/memory/utils/near_duplicate.py` + `memory_core/memory.py`：合并同一 session 里近似重复的 INSERT（`REMA_DEDUP`）。
-- `qa_prompt_generator.py` / `prompt_generator.py`：UPDATE 之后保留首次日期，并加 `last_updated`（`REMA_SHOW_UPDATE_DATES`）。
-- `judge_llm.py`：answer agent 的长度设置；judge 的配置。
+- `verl/workers/reward_manager/rema.py`: keeps per-question scores (`REMA_KEEP_QA_SCORES`, `take_qa_scores`), so the k rerolls use the same questions.
+- `verl/rema_separated_trainer/{config/ppo_trainer.yaml, ppo/ray_trainer.py, ppo/multi_agent_rollout.py}`: `trainer.selector_stage2.*` config and hooks.
+- `rema_trainer/memory/utils/date_normalizer.py`: relative dates converted to absolute dates in code (`REMA_DATE_NORMALIZE`).
+- `rema_trainer/memory/utils/near_duplicate.py` + `memory_core/memory.py`: near-duplicate INSERTs within a session are merged (`REMA_DEDUP`).
+- `qa_prompt_generator.py` / `prompt_generator.py`: after an UPDATE the first date is kept and `last_updated` is added (`REMA_SHOW_UPDATE_DATES`).
+- `judge_llm.py`: answer-agent lengths and judge settings.
 
 ---
 
-## 4. next_signal 的配置
+## 4. next_signal configuration
 
-由 `run_next.sh` 提交，等价于：
+Submitted with `run_next.sh`, equivalent to:
 
 ```bash
 cd next_signal
 MODE=signal RUN=next_signal ./run_next.sh
 ```
 
-（`selector.json` 中记录的 `mode` 为 `signal`；每个 iteration 有 16 条 global pathway，即 2 段训练对话 × 8。）
+(`selector.json` records `mode: signal`; each iteration has 16 global pathways, i.e. 2 training conversations × 8.)
 
-| 设置 | 值 |
+| Setting | Value |
 |---|---|
-| 训练数据 | `processed_stage2_extra`（训练对话加了额外题；val/test 与 `processed_stage2` 相同） |
-| global pathways / 对话 | 8（`actor_rollout_ref.rollout.n`） |
-| reroll session / 对话 | 8（`allocation.sessions_per_conversation`） |
-| 每个 reroll 的 branch 数 k | 4（`local_rollout_n`） |
-| reroll reward | 0.7 × 本 session QA + 0.3 × 之前 session QA，减去组均值；没有 UPDATE bonus（`reasoning_update_bonus_weight=0`） |
+| Training data | `processed_stage2_extra` (training conversations with extra questions; val/test identical to `processed_stage2`) |
+| Global pathways per conversation | 8 (`actor_rollout_ref.rollout.n`) |
+| Rerolled sessions per conversation | 8 (`allocation.sessions_per_conversation`) |
+| Branches per reroll k | 4 (`local_rollout_n`) |
+| Reroll reward | 0.7 × this session's QA + 0.3 × earlier sessions' QA, minus the group mean; no UPDATE bonus (`reasoning_update_bonus_weight=0`) |
 | entropy_coeff | 0.005 |
-| 长度 | memory manager prompt 28672 / response 4096，每个 session 4 个 chunk；answer agent prompt 12288 / response 4096（含 reasoning） |
-| 训练轮数 | 30 iterations，每 5 轮存一次 checkpoint（step 5, 10, …, 30） |
-| 资源 | 4×H200：GPU0 gpt-oss（TP1），GPU1 extractor，GPU2–3 memory manager |
-| 共享修复 | `REMA_DATE_NORMALIZE=1 REMA_SHOW_UPDATE_DATES=1 REMA_DEDUP=1`（都可以单独关掉做 ablation） |
+| Lengths | memory manager prompt 28672 / response 4096, 4 chunks per session; answer agent prompt 12288 / response 4096 (including reasoning) |
+| Training | 30 iterations, checkpoint every 5 (steps 5, 10, …, 30) |
+| Resources | 4×H200: GPU0 gpt-oss (TP1), GPU1 extractor, GPU2–3 memory manager |
+| Shared fixes | `REMA_DATE_NORMALIZE=1 REMA_SHOW_UPDATE_DATES=1 REMA_DEDUP=1` (each can be switched off for ablations) |
 
-`run_next.sh` 的其他用法：
+Other uses of `run_next.sh`:
 
 ```bash
-DRY=1 MODE=signal ./run_next.sh            # 只打印 sbatch 命令，不提交
-MODE=random CHECK=8 ./run_next.sh          # 先跑 8 轮 random，再用 check_reroll.py 检查
-SMOKE=1 MODE=signal ./run_next.sh          # tiny 数据跑 1 轮
-GPUS=3 / GPUS=2                            # 3 卡或 gpu_devel 2 卡布局
-HOME_OUT=1                                 # 所有输出写到 $HOME/memr2_tests（不存 checkpoint，不开 wandb）
+DRY=1 MODE=signal ./run_next.sh            # print the sbatch command, submit nothing
+MODE=random CHECK=8 ./run_next.sh          # 8 iterations of random first, then check_reroll.py
+SMOKE=1 MODE=signal ./run_next.sh          # 1 iteration on tiny data
+GPUS=3 / GPUS=2                            # 3-GPU or 2-GPU (gpu_devel) layout
+HOME_OUT=1                                 # all outputs under $HOME/memr2_tests (no checkpoints, no wandb)
 ```
 
-对照组用同一个脚本：`MODE=random`、`MODE=lp`、`MODE=ts`（`next_ts`）。
+Comparison arms use the same script: `MODE=random`, `MODE=lp`, `MODE=ts` (`next_ts`).
 
 ---
 
-## 5. 评测
+## 5. Evaluation
 
 ```bash
 cd next_signal
-sbatch run_eval_merge.sbatch <tag> ...     # tag = base / <mode>:<step> 等，见脚本开头的注释
+sbatch run_eval_merge.sbatch <tag> ...     # tag = base / <mode>:<step> etc., see the comment at the top of the script
 ```
 
-- 先把 checkpoint 转成 HF 格式（`selector_pipeline/eval/convert_ckpt.py`），再在 test 上用与训练相同的长度、chunk、日期修复和去重跑一遍。
-- 答题用 `aa_grpo`，`_ansoss` 后缀的结果答题用 gpt-oss；judge 用 gpt-4o-mini。
-- 结果在 `$S/eval_merge/test_results/next_signal_step{5,10,15,20,25,30}{,_ansoss}{,_judge}.json`。
+- Checkpoints are converted to HF (`selector_pipeline/eval/convert_ckpt.py`), then run on test with the same lengths, chunks, date fixes and dedup as in training.
+- Answers by `aa_grpo` (by gpt-oss for the `_ansoss` results); judge gpt-4o-mini.
+- Results: `$S/eval_merge/test_results/next_signal_step{5,10,15,20,25,30}{,_ansoss}{,_judge}.json`.
 
 ---
 
-## 6. 环境与路径（Bouchet）
+## 6. Environment and paths (Bouchet)
 
-- 代码：`/nfs/roberts/project/cpsc4880/cpsc4880_hw627/memory-r2-next`
+- Code: `/nfs/roberts/project/cpsc4880/cpsc4880_hw627/memory-r2-next`
 - `S=/nfs/roberts/scratch/cpsc4880/cpsc4880_hw627/memory2`
-  - 数据：`$S/data/locomo/processed_stage2_extra`
-  - run 输出：`$S/test-outputs/next_signal/`（`selector.json`、`selector_metrics.jsonl`、`qa_scores.jsonl`、`u_labels.json`）
-  - checkpoint：`$S/checkpoints/verl_examples/next_signal`
-  - 记忆快照：`$S/memory_snapshots_next_signal`
-  - 评测：`$S/eval_merge/{models,qa_dumps,test_results}/`
-- Python env：`/nfs/roberts/project/cpsc4880/cpsc4880_hw627/envs/{rema,rema-gptoss}`；gpt-oss env 另外要装 `src/requirements-gptoss-trainer.txt`
-- API key 从 `$HOME/.memory_r2_keys` 读取（`JUDGE_API_KEY`、`WANDB_API_KEY`），**不在仓库里**。
+  - data: `$S/data/locomo/processed_stage2_extra`
+  - run outputs: `$S/test-outputs/next_signal/` (`selector.json`, `selector_metrics.jsonl`, `qa_scores.jsonl`, `u_labels.json`)
+  - checkpoints: `$S/checkpoints/verl_examples/next_signal`
+  - memory snapshots: `$S/memory_snapshots_next_signal`
+  - evaluation: `$S/eval_merge/{models,qa_dumps,test_results}/`
+- Python envs: `/nfs/roberts/project/cpsc4880/cpsc4880_hw627/envs/{rema,rema-gptoss}`; the gpt-oss env also needs `src/requirements-gptoss-trainer.txt`
+- API keys are read from `$HOME/.memory_r2_keys` (`JUDGE_API_KEY`, `WANDB_API_KEY`) and are **not in the repository**.
 
-脚本里的绝对路径都指向 Bouchet，换机器的话要改 `run_next.sh`、`bash.sh`、`run_h200.sbatch` 等文件里的 `P` / `S` 和 `cd` 路径。
+All absolute paths in the scripts point to Bouchet. On another machine, change `P` / `S` and the `cd` paths in `run_next.sh`, `bash.sh`, `run_h200.sbatch`, etc.
 
-## 7. 测试
+## 7. Tests
 
 ```bash
 cd next_signal

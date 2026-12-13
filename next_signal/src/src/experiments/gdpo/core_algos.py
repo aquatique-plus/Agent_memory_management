@@ -379,7 +379,7 @@ def compute_policy_loss(
                 turn_counts = turn_masks.sum(dim=1)  # (bsz, max_turns)
                 turn_weights = (1 / turn_counts).masked_fill(turn_counts == 0, 0).unsqueeze(1)  # (bsz, 1, max_turns)
 
-                # 权重直接广播，计算总的权重
+                # broadcast the weights directly and compute the total weight
                 weights = (turn_masks * turn_weights).sum(dim=-1)  # (bsz, seq_len)
             # assert (weights != 0).sum() == (eos_mask != 0).sum()
 

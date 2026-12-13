@@ -76,45 +76,45 @@ def load(run):
 
 R = {A: load(A), B: load(B)}
 its = sorted(set(R[A]["final"]) & set(R[B]["final"]) & set(R[A]["rec"]) & set(R[B]["rec"]))
-print(f"A = {A}（有 selector），B = {B}（对照）")
+print(f"A = {A} (with selector), B = {B} (control)")
 for x in (A, B):
-    print(f"  {x}: 完成 {len(R[x]['rec'])} 轮")
+    print(f"  {x}: {len(R[x]['rec'])} iterations done")
 if not its:
-    print("两边还没有共同完成的轮次，先不比。")
+    print("no iteration finished by both yet, nothing to compare.")
     raise SystemExit
-print(f"  共同完成 {len(its)} 轮（第 {its[0]}–{its[-1]} 轮），只比这些")
+print(f"  {len(its)} iterations finished by both (iterations {its[0]}–{its[-1]}), comparing only these")
 
-print("\n== 1 训练曲线：每轮跑完 16 个 session 后答全部题的 F1（训练对话，8 条路径平均）")
+print("\n== 1 Training curve: F1 on all questions after all 16 sessions, per iteration (training conversations, mean of 8 pathways)")
 c = {x: [R[x]["final"][i] for i in its] for x in (A, B)}
 s = {x: smooth(c[x]) for x in (A, B)}
 for x in (A, B):
     print(f"  {x:14s} {spark(c[x])}  " + " ".join(f"{v:.3f}" for v in c[x]))
 d = [a - b for a, b in zip(c[A], c[B])]
-print(f"  第 {its[0]} 轮两边都还没训练，差 {d[0]:+.3f}：这一轮的差别纯属噪声，可以当噪声大小的参考")
+print(f"  at iteration {its[0]} neither side has trained yet, gap {d[0]:+.3f}: pure noise, a reference for the noise level")
 
-print("\n== 2 分数更高吗")
+print("\n== 2 Higher score?")
 n = min(5, len(its))
 last = {x: c[x][-n:] for x in (A, B)}
 gap = mean(last[A]) - mean(last[B])
 noise = math.sqrt(sd(last[A]) ** 2 / n + sd(last[B]) ** 2 / n) if n > 1 else float("nan")
-print(f"  最近 {n} 轮平均：A {mean(last[A]):.3f}，B {mean(last[B]):.3f}，差 {gap:+.3f}（轮间波动约 ±{2 * noise:.3f}）")
+print(f"  mean of the last {n} iterations: A {mean(last[A]):.3f}, B {mean(last[B]):.3f}, gap {gap:+.3f} (iteration-to-iteration noise about ±{2 * noise:.3f})")
 if len(its) < 5:
-    print("  → 轮数太少，先不下结论")
+    print("  → too few iterations, no conclusion yet")
 elif abs(gap) <= 2 * noise:
-    print("  → 差别在波动范围内，看不出谁高")
+    print("  → gap within the noise, neither is higher")
 else:
-    print(f"  → {'A（有 selector）' if gap > 0 else 'B（对照）'}更高，但这只是一个 seed，且是训练对话上的分数")
+    print(f"  → {'A (with selector)' if gap > 0 else 'B (control)'} is higher, but this is one seed and the score is on training conversations")
 
-print("\n== 3 收敛更快吗")
+print("\n== 3 Faster convergence?")
 if len(its) < 10:
-    print("  不到 10 轮，先不判断")
+    print("  fewer than 10 iterations, no judgement yet")
 else:
     start = mean([c[A][0], c[B][0]])
     # common target: 80% of the way to the lower plateau, so that both runs reach it
     plateau = min(mean(last[A]), mean(last[B]))
     target = start + 0.8 * (plateau - start)
     if plateau - start < 0.03:
-        print(f"  两边都没怎么涨（起点 {start:.3f}，后期 {plateau:.3f}），谈不上谁快")
+        print(f"  neither side improved much (start {start:.3f}, later {plateau:.3f}), so neither is faster")
     else:
         # reached and kept: from that iteration on the smoothed curve stays above the target
         def first(x):
@@ -123,49 +123,49 @@ else:
                     return its[i]
             return None
         fa, fb = first(A), first(B)
-        print(f"  共同目标 F1 {target:.3f}（起点到较低一边后期水平的 80%）：A 第 {fa} 轮到，B 第 {fb} 轮到")
+        print(f"  common target F1 {target:.3f} (80% of the way from the start to the lower side's later level): A reaches it at iteration {fa}, B at {fb}")
         m = min(len(its), 15)
         ga, gb = mean(c[A][:m]), mean(c[B][:m])
-        print(f"  前 {m} 轮的平均 F1（曲线下面积）：A {ga:.3f}，B {gb:.3f}，差 {ga - gb:+.3f}")
+        print(f"  mean F1 of the first {m} iterations (area under the curve): A {ga:.3f}, B {gb:.3f}, gap {ga - gb:+.3f}")
         if fa and fb and abs(fa - fb) <= 2:
-            print("  → 相差不超过 2 轮，看不出谁快")
+            print("  → at most 2 iterations apart, neither is faster")
         elif fa and fb:
-            print(f"  → {'A' if fa < fb else 'B'} 更快约 {abs(fa - fb)} 轮（一个 seed）")
+            print(f"  → {'A' if fa < fb else 'B'} is faster by about {abs(fa - fb)} iterations (one seed)")
         else:
-            print("  → 有一边没有稳定到达目标")
-    print("  注意：A 的前 4 轮是把每个 session 各练一次，真正按 V+U 选从第 5 轮开始")
+            print("  → one side did not reach the target stably")
+    print("  note: A's first 4 iterations train every session once; selection by V+U starts at iteration 5")
 
-print("\n== 4 selector 真的选得不同吗（前提：不同才谈得上有用）")
+print("\n== 4 Does the selector really choose differently? (it can only help if it does)")
 def groups(x, lo=5):
     return [g for i in its if i >= lo for g in R[x]["rec"][i]["allocation"]]
 U = R[A]["u"] or R[B]["u"]
 if its[-1] < 5:
-    print("  还没到第 5 轮")
+    print("  iteration 5 not reached yet")
 else:
-    for name, f in (("V（选中组测到的）", lambda g: g.get("v_measured")),
-                    ("组内标准差", lambda g: sd(g["branch_reward"])),
-                    ("U（选中组的）", lambda g: U.get((g["conversation_id"], g["session_id"])))):
+    for name, f in (("V (measured on chosen groups)", lambda g: g.get("v_measured")),
+                    ("within-group std", lambda g: sd(g["branch_reward"])),
+                    ("U (of chosen groups)", lambda g: U.get((g["conversation_id"], g["session_id"])))):
         va = [v for v in map(f, groups(A)) if v is not None]
         vb = [v for v in map(f, groups(B)) if v is not None]
         if va and vb:
             se = math.sqrt(sd(va) ** 2 / len(va) + sd(vb) ** 2 / len(vb)) if min(len(va), len(vb)) > 1 else float("nan")
             diff = mean(va) - mean(vb)
-            print(f"  {name}: A {mean(va):.4f}（{len(va)} 组），B {mean(vb):.4f}（{len(vb)} 组），差 {diff:+.4f} ± {2 * se:.4f}" +
-                  ("  → 在误差内" if not abs(diff) > 2 * se else ("  → A 更高" if diff > 0 else "  → B 更高")))
-    print("  两个模型训练得不一样，V 和标准差的差别不全是选法造成的；U 只和 session 有关，最能说明选法")
+            print(f"  {name}: A {mean(va):.4f} ({len(va)} groups), B {mean(vb):.4f} ({len(vb)} groups), diff {diff:+.4f} ± {2 * se:.4f}" +
+                  ("  → within error" if not abs(diff) > 2 * se else ("  → A higher" if diff > 0 else "  → B higher")))
+    print("  the two models train differently, so differences in V and std are not all due to the selection; U depends only on the session and says most about the selection")
     for x in (A, B):
         h = collections.Counter(g["session_id"] for g in groups(x))
-        print(f"  {x} 每个 session 被选次数（第 5 轮起）: {dict(sorted(h.items()))}")
+        print(f"  {x} times each session was chosen (from iteration 5): {dict(sorted(h.items()))}")
 
-print("\n== 5 记忆的行为")
-for key, name in (("memory/update_share", "UPDATE 占比"), ("memory/final_bank_size_mean", "记忆条数")):
+print("\n== 5 Memory behaviour")
+for key, name in (("memory/update_share", "UPDATE share"), ("memory/final_bank_size_mean", "memory entries")):
     for x in (A, B):
         v = [R[x]["step"].get(i, {}).get(key) for i in its]
         v = [q for q in v if q is not None]
         if v:
-            print(f"  {name} {x:14s} 开始 {v[0]:.3g}，现在 {mean(v[-3:]):.3g}  {spark(v)}")
+            print(f"  {name} {x:14s} start {v[0]:.3g}, now {mean(v[-3:]):.3g}  {spark(v)}")
 
-print("\n== 6 测试集（7 段对话，719 题；answer agent aa_grpo，judge gpt-4o-mini）")
+print("\n== 6 Test set (7 conversations, 719 questions; answer agent aa_grpo, judge gpt-4o-mini)")
 E = f"{o.root}/eval_merge/test_results"
 def result(name):
     p, q = f"{E}/{name}.json", f"{E}/{name}_judge.json"
@@ -173,7 +173,7 @@ def result(name):
     ju = json.load(open(q))["summary"]["overall"].get("llm_judge_mean") if os.path.exists(q) else None
     return f1, ju
 short = {x: x.replace("merge_", "") for x in (A, B)}
-rows = [("base", "base")] + [(f"{short[x]} 第 {k} 轮", f"{short[x]}_step{k}") for k in (10, 20, 30) for x in (A, B)]
+rows = [("base", "base")] + [(f"{short[x]} iteration {k}", f"{short[x]}_step{k}") for k in (10, 20, 30) for x in (A, B)]
 any_ = False
 for label, name in rows:
     f1, ju = result(name)
@@ -181,4 +181,4 @@ for label, name in rows:
         any_ = True
         print(f"  {label:16s} F1 {100 * f1 if f1 is not None else float('nan'):.1f}  judge {100 * ju if ju is not None else float('nan'):.1f}")
 if not any_:
-    print("  还没有评测结果（训练完后用 run_eval_merge.sbatch 跑）")
+    print("  no evaluation results yet (run run_eval_merge.sbatch after training)")
