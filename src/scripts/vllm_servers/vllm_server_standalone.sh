@@ -5,6 +5,7 @@
 VLLM_JUDGE_MODEL=${VLLM_JUDGE_MODEL:-"openai/gpt-oss-120b"}
 VLLM_TENSOR_PARALLEL=${VLLM_TENSOR_PARALLEL:-1}
 VLLM_MAX_MODEL_LEN=${VLLM_MAX_MODEL_LEN:-16384}
+VLLM_GPU_MEMORY_UTILIZATION=${VLLM_GPU_MEMORY_UTILIZATION:-0.70}
 
 SIF_PATH=/hkfs/work/workspace/scratch/tum_eyi5958-myspace2/projects/ReMA-public/vllm-openai.sif
 RENDEZVOUS_DIR=${RENDEZVOUS_DIR:-/hkfs/work/workspace/scratch/tum_eyi5958-myspace2/projects/ReMA-public/vllm_servers}
@@ -60,7 +61,7 @@ apptainer run --nv \
     --port "$VLLM_PORT" \
     --tensor-parallel-size "$VLLM_TENSOR_PARALLEL" \
     --max-model-len "$VLLM_MAX_MODEL_LEN" \
-    --gpu-memory-utilization 0.85 \
+    --gpu-memory-utilization "$VLLM_GPU_MEMORY_UTILIZATION" \
     --max-num-seqs 512 \
     --no-enable-prefix-caching \
     --max-cudagraph-capture-size 2048 \

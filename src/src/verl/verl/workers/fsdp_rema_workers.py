@@ -26,6 +26,7 @@ from torch.distributed.device_mesh import init_device_mesh
 import verl.utils.torch_functional as verl_F
 from omegaconf import DictConfig, open_dict
 from verl import DataProto
+from verl.protocol import all_gather_data_proto
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import register, Dispatch
 from verl.utils import hf_tokenizer, hf_processor
@@ -70,6 +71,32 @@ def get_sharding_strategy(device_mesh):
             f"Get device mesh ndim={device_mesh.ndim}, but only support 1 or 2"
         )
     return sharding_strategy
+
+
+class StaticVLLMShardingManager:
+    def __init__(self, device_mesh):
+        self.tp_size = device_mesh["infer_tp"].size()
+        self.tp_rank = device_mesh["infer_tp"].get_local_rank()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+    def preprocess_data(self, data: DataProto) -> DataProto:
+        if self.tp_size > 1:
+            from vllm.distributed import parallel_state as vllm_ps
+
+            group = vllm_ps.get_tensor_model_parallel_group()
+            process_group = getattr(group, "device_group", group)
+            all_gather_data_proto(data=data, process_group=process_group)
+        return data
+
+    def postprocess_data(self, data: DataProto) -> DataProto:
+        if self.tp_size == 1:
+            return data
+        return data.chunk(chunks=self.tp_size)[self.tp_rank]
 
 
 class ActorRolloutRefWorker(Worker):
@@ -358,10 +385,31 @@ class ActorRolloutRefWorker(Worker):
 
         elif rollout_name == 'vllm':
             from verl.workers.rollout.vllm_rollout import vLLMRollout, vllm_mode
-            from verl.workers.sharding_manager import FSDPVLLMShardingManager
             log_gpu_memory_usage(f'Before building {rollout_name} rollout',
                                  logger=None)
             local_path = copy_to_local(self.config.model.path)
+            if self.config.rollout.get("selector_inference_only", False):
+                if self.role != "rollout" or vllm_mode != "spmd":
+                    raise ValueError(
+                        "selector inference-only requires a rollout worker and "
+                        "the vLLM SPMD backend"
+                    )
+                if self.config.rollout.get("enable_sleep_mode", False):
+                    raise ValueError(
+                        "selector inference-only requires "
+                        "rollout.enable_sleep_mode=false"
+                    )
+                rollout = vLLMRollout(model_path=local_path,
+                                      config=self.config.rollout,
+                                      tokenizer=self.tokenizer,
+                                      model_hf_config=self.actor_model_config,
+                                      device_mesh=rollout_device_mesh)
+                rollout_sharding_manager = StaticVLLMShardingManager(
+                    rollout_device_mesh
+                )
+                return rollout, rollout_sharding_manager
+
+            from verl.workers.sharding_manager import FSDPVLLMShardingManager
             if vllm_mode == 'customized':
                 rollout = vLLMRollout(actor_module=self.actor_module_fsdp,
                                       config=self.config.rollout,
@@ -430,10 +478,57 @@ class ActorRolloutRefWorker(Worker):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
-        from verl.workers.actor import DataParallelReMAPPOActor
         # This is used to import external_lib into the huggingface systems
         import_external_libs(self.config.model.get('external_lib', None))
 
+        if (
+            self.role == "rollout"
+            and self.config.rollout.get("selector_inference_only", False)
+        ):
+            if self.config.rollout.name != "vllm":
+                raise ValueError(
+                    "selector inference-only currently requires rollout.name=vllm"
+                )
+            from transformers import AutoConfig
+            from omegaconf import OmegaConf
+            from verl.utils.model import get_generation_config, update_model_config
+
+            trust_remote_code = self.config.model.get("trust_remote_code", False)
+            local_path = copy_to_local(self.config.model.path)
+            self.tokenizer = hf_tokenizer(
+                local_path, trust_remote_code=trust_remote_code
+            )
+            self.processor = hf_processor(
+                local_path, trust_remote_code=trust_remote_code
+            )
+            self.actor_model_config = AutoConfig.from_pretrained(
+                local_path, trust_remote_code=trust_remote_code
+            )
+            override_model_config = OmegaConf.to_container(
+                self.config.model.get("override_config", OmegaConf.create())
+            )
+            override_model_config.update(
+                {
+                    "bos_token_id": self.tokenizer.bos_token_id,
+                    "eos_token_id": self.tokenizer.eos_token_id,
+                    "pad_token_id": self.tokenizer.pad_token_id,
+                }
+            )
+            update_model_config(
+                self.actor_model_config,
+                override_config_kwargs=override_model_config,
+            )
+            self.generation_config = get_generation_config(
+                local_path, trust_remote_code=trust_remote_code
+            )
+            self.actor_module_fsdp = None
+            self.actor_module = None
+            self.actor_optimizer = None
+            self.actor_lr_scheduler = None
+            self.rollout, self.rollout_sharding_manager = self._build_rollout()
+            return
+
+        from verl.workers.actor import DataParallelReMAPPOActor
         from omegaconf import OmegaConf
         override_model_config = OmegaConf.to_container(
             self.config.model.get('override_config', OmegaConf.create()))
@@ -517,8 +612,15 @@ class ActorRolloutRefWorker(Worker):
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.actor_module_fsdp)
         if self._is_offload_optimizer:
-            load_fsdp_optimizer(optimizer=self.actor_optimizer,
-                                device_id=torch.cuda.current_device())
+            # Keep Adam states (~2x fp32 params, ~30 GB/GPU for 7B on 2 GPUs) on CPU
+            # during forward/backward; the actor moves them to GPU only around
+            # optimizer.step(). Loading them up front OOMed the backward pass from
+            # the 2nd update on (the 1st update has no optimizer state yet).
+            device_id = torch.cuda.current_device()
+            self.actor.optimizer_state_to_gpu = lambda: load_fsdp_optimizer(
+                optimizer=self.actor_optimizer, device_id=device_id)
+            self.actor.optimizer_state_to_cpu = lambda: offload_fsdp_optimizer(
+                optimizer=self.actor_optimizer)
 
         log_gpu_memory_usage('Before update policy', logger=logger)
 
@@ -848,18 +950,6 @@ class ActorRolloutRefWorker(Worker):
 
         if self._is_offload_optimizer:
             offload_fsdp_optimizer(self.actor_optimizer)
-
-    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def release_gpu_memory(self):
-        """Drop PyTorch's cached blocks and return this rank's free GPU bytes.
-
-        Used to hand the GPUs to the time-shared answer agent (rema_trainer/answer_agent_timeshare.py);
-        what stays resident is governed by the fsdp_config offload flags and vLLM's sleep mode.
-        """
-        import gc
-        gc.collect()
-        torch.cuda.empty_cache()
-        return torch.cuda.mem_get_info()[0]
 
 
 class CriticWorker(Worker):

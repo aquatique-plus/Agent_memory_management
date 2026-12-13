@@ -7,11 +7,32 @@ memories from two speakers in a conversation.
 
 from typing import List, Dict, Any, Optional, Tuple
 import json
+import os
 from pathlib import Path
 from verl.rema_trainer.memory.memory_core.memory import Memory
 
 # Module-level cache for template files (path -> content)
 _TEMPLATE_CACHE: Dict[str, str] = {}
+
+
+def _show_update_dates() -> bool:
+    return os.environ.get("REMA_SHOW_UPDATE_DATES", "0") == "1"
+
+
+_UPDATE_DATE_NOTE = (
+    "A memory with \"last_updated\" was first recorded at \"session_time\" and "
+    "last changed or mentioned again at \"last_updated\".\n"
+)
+
+
+def _with_update_date(entry: Dict[str, Any], memory_dict: Dict[str, Any]) -> Dict[str, Any]:
+    """Add last_updated when a later session changed this memory."""
+    if not _show_update_dates():
+        return entry
+    last = memory_dict.get("last_session_time")
+    if last and last != entry.get("session_time"):
+        entry["last_updated"] = last
+    return entry
 
 
 def _temporal_group_key(session_id: Any) -> Tuple[int, int]:
@@ -80,17 +101,18 @@ def format_memories_for_speaker(
                         "session_time": session_time,
                         "content": content,
                         "dia_ids": dia_ids,
-                        "similarity_score": similarity_score
+                        "similarity_score": similarity_score,
+                        "memory": memory_dict,
                     })
 
         # Group by session to avoid scattered chronology while keeping relevance inside each session.
         candidates.sort(key=lambda c: (_temporal_group_key(c.get("session_id")), -c.get("similarity_score", 0.0)))
         dia_ids_list = []
         for candidate in candidates:
-            formatted_memories.append({
+            formatted_memories.append(_with_update_date({
                 "session_time": candidate.get("session_time"),
                 "content": candidate.get("content")
-            })
+            }, candidate["memory"]))
             for dia_id in candidate.get("dia_ids", []):
                 if dia_id not in dia_ids_list:
                     dia_ids_list.append(dia_id)
@@ -109,11 +131,11 @@ def format_memories_for_speaker(
 
         # Format the memories
         for mem in speaker_memories:
-            formatted_memories.append({
+            formatted_memories.append(_with_update_date({
                 # "memory_id": mem.get("memory_id"), # Removed memory_id from output
                 "session_time": mem.get("session_time"),
                 "content": mem.get("content")
-            })
+            }, mem))
     
     return formatted_memories, dia_ids_list
 
@@ -183,7 +205,14 @@ def generate_qa_prompt(
     speaker_2_memories_json = json.dumps(speaker_2_memories, indent=2)
     
     # Replace placeholders in template
-    prompt = template.replace("{{speaker_1}}", speaker_1)
+    prompt = template
+    if _show_update_dates():
+        prompt = prompt.replace(
+            "Memories for user {{speaker_1}}:",
+            _UPDATE_DATE_NOTE + "\nMemories for user {{speaker_1}}:",
+            1,
+        )
+    prompt = prompt.replace("{{speaker_1}}", speaker_1)
     prompt = prompt.replace("{{speaker_2}}", speaker_2)
     prompt = prompt.replace("{{speaker_1_memories}}", speaker_1_memories_json)
     prompt = prompt.replace("{{speaker_2_memories}}", speaker_2_memories_json)

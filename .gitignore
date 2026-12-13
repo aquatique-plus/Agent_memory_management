@@ -1,4 +1,11 @@
 /.claude
 /docs
 CLAUDE.md
-summary.md
+summary.mdcache
+logs
+wandb
+outputs
+__pycache__
+*.pyc
+judge_cache_*
+.src_git_upstream

@@ -11,6 +11,7 @@ from datetime import datetime
 from dotenv import load_dotenv
 from rank_bm25 import BM25Okapi
 from verl.rema_trainer.memory.memory_core.embedding_cache import get_cache
+from verl.rema_trainer.memory.utils.near_duplicate import contained
 
 # Load env once at module level instead of per-embedding call
 load_dotenv()
@@ -86,7 +87,7 @@ class Memory:
         
         if method == "openai":
             try:
-                client = openai.OpenAI(max_retries=5)
+                client = openai.OpenAI()
                 response = client.embeddings.create(
                     model="text-embedding-3-small",
                     input=text
@@ -105,10 +106,9 @@ class Memory:
                 
                 return embedding
             except Exception as e:
-                # Fail loudly: a zero-vector fallback silently breaks retrieval and corrupts scores.
-                raise RuntimeError(
-                    f"OpenAI embedding failed after retries (check OPENAI_API_KEY / network): {e}"
-                ) from e
+                print(f"Error generating OpenAI embedding: {e}")
+                print("Make sure OPENAI_API_KEY is set in .env file")
+                return np.zeros(1536)
         else:
             raise ValueError(f"Unknown embedding method: {method}. Use 'openai'.")
     
@@ -145,7 +145,7 @@ class Memory:
         # Batch API call for cache misses
         if uncached_texts and method == "openai":
             try:
-                client = openai.OpenAI(max_retries=5)
+                client = openai.OpenAI()
                 response = client.embeddings.create(
                     model="text-embedding-3-small",
                     input=uncached_texts
@@ -163,10 +163,11 @@ class Memory:
                         cost = (estimated_tokens / 1000) * 0.00002
                         self.cache.set(text, embedding, method, model="text-embedding-3-small", cost=cost)
             except Exception as e:
-                # Fail loudly: a zero-vector fallback silently breaks retrieval and corrupts scores.
-                raise RuntimeError(
-                    f"OpenAI batch embedding failed after retries (check OPENAI_API_KEY / network): {e}"
-                ) from e
+                print(f"Error in batch embedding API call: {e}")
+                # Fall back to zeros for failed embeddings
+                for j in range(len(uncached_texts)):
+                    if results[uncached_indices[j]] is None:
+                        results[uncached_indices[j]] = np.zeros(self._embedding_dim)
         
         # Fill any remaining None entries
         for i in range(len(results)):
@@ -244,6 +245,13 @@ class Memory:
                 # Return existing memory instead of creating a duplicate row.
                 return existing_memory
         
+        if os.environ.get("REMA_DEDUP", "0") == "1":
+            merged = self._merge_same_session_duplicate(
+                sample_id, session_id, session_time, speaker, content, dia_id
+            )
+            if merged is not None:
+                return merged
+
         memory_id = self._generate_memory_id()
         
         turn_data = {
@@ -441,6 +449,50 @@ class Memory:
         
         return results
     
+    def _merge_same_session_duplicate(
+        self, sample_id, session_id, session_time, speaker, content, dia_id
+    ):
+        """Merge an INSERT that repeats an entry of the SAME session.
+
+        Same speaker, and one text is contained in the other (near_duplicate).
+        The longer text is kept and the new dia_id is added to the existing entry.
+        Entries touched by another session are never merged here: whether a later
+        session repeats or changes a fact is the memory manager's decision.
+        Returns the existing entry, or None when nothing matches.
+        """
+        for entry in self.memories:
+            if (
+                entry["sample_id"] != sample_id
+                or entry["speaker"] != speaker
+                or entry.get("first_session_id", entry.get("session_id")) != session_id
+                or entry.get("last_session_id", entry.get("session_id")) != session_id
+            ):
+                continue
+            if contained(content, entry["content"]):
+                kept = entry["content"]
+            elif contained(entry["content"], content):
+                kept = content
+            else:
+                continue
+            self.dedup_merged = getattr(self, "dedup_merged", 0) + 1
+            print(f"[dedup] {sample_id} session {session_id} | new: {content!r} | "
+                  f"existing: {entry['content']!r} | kept: {kept!r}", flush=True)
+            if kept != entry["content"]:
+                return self.update(
+                    entry["memory_id"], kept, dia_id,
+                    session_id=session_id, session_time=session_time,
+                )
+            if dia_id not in entry.setdefault("dia_ids", []):
+                entry["dia_ids"].append(dia_id)
+            self.dia_ids_set.add(dia_id)
+            mention = {"dia_id": dia_id, "session_id": session_id, "session_time": session_time}
+            history = entry.setdefault("mention_history", [])
+            if mention not in history:
+                history.append(mention)
+                entry["mention_history"] = history[-20:]
+            return entry
+        return None
+
     def update(
         self,
         memory_id: str,

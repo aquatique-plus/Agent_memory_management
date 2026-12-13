@@ -10,14 +10,63 @@ import torch
 import unicodedata
 import json
 from verl.rema_trainer.memory.memory_core.memory import Memory
-from verl.rema_trainer.memory.memory_core.memory_manager import (
-    MemoryManager, memory_ops_dump_path, memory_snapshot_contents, dump_memory_ops,
-)
+from verl.rema_trainer.memory.memory_core.memory_manager import MemoryManager
 from verl.rema_trainer.memory.memory_core.prompt_generator import format_turns_for_prompt, generate_memory_prompt_using_facts
 from verl.rema_trainer.memory.utils.parse_response import extract_llm_json_from_response
+from verl.rema_trainer.memory.utils.date_normalizer import normalize_facts
+import os
+import re
+
+# GPT-OSS (harmony format) emits an analysis channel before the final answer.
+# vLLM returns both concatenated; with special tokens skipped it looks like
+# "analysis<reasoning>assistantfinal<answer>".
+_HARMONY_FINAL_RE = re.compile(r"<\|channel\|>final<\|message\|>")
+_HARMONY_END_TOKENS = ("<|return|>", "<|end|>", "<|call|>")
+
+
+def _is_harmony_tokenizer(tokenizer: PreTrainedTokenizer) -> bool:
+    return "<|channel|>" in tokenizer.get_vocab()
+
+
+def _strip_harmony_reasoning(text: str) -> Tuple[str, bool]:
+    """Keep only the final-channel answer of a GPT-OSS response.
+
+    Returns (final_text, has_final). If the model never reached the final
+    channel (e.g. truncated while thinking), returns ("", False).
+    """
+    matches = list(_HARMONY_FINAL_RE.finditer(text))
+    if matches:
+        final = text[matches[-1].end():]
+    elif "assistantfinal" in text:
+        final = text.rsplit("assistantfinal", 1)[1]
+    elif text.lstrip().startswith(("analysis", "<|channel|>analysis")):
+        return "", False
+    else:
+        return text, True
+    for tok in _HARMONY_END_TOKENS:
+        final = final.replace(tok, "")
+    return final.strip(), True
 
 def normalize_text(text):
     return unicodedata.normalize('NFKC', text)
+
+
+def _conversation_input_ids(
+    conversation: List[Dict[str, str]],
+    tokenizer: PreTrainedTokenizer,
+) -> List[int]:
+    if not conversation or conversation[-1]["role"] != "assistant":
+        raise AssertionError("conversation must end with an assistant message")
+    prompt = tokenizer.apply_chat_template(
+        conversation[:-1],
+        add_generation_prompt=True,
+        tokenize=False,
+    )
+    return tokenizer.encode(
+        prompt + conversation[-1]["content"],
+        add_special_tokens=True,
+    )
+
 
 def _pad_history(input_historys: List[List[Dict[str, str]]],
                  max_length: int,
@@ -161,7 +210,18 @@ class MultiAgentRollout:
 
         return prompts
     
-    def generate_memory_prompts(self, sample_ids, chunk_ids, facts_responses, epochs, split, conv_memories=None) -> Tuple[List[str], List[Memory], MemoryManager]:
+    def generate_memory_prompts(
+        self,
+        sample_ids,
+        chunk_ids,
+        facts_responses,
+        epochs,
+        split,
+        conv_memories=None,
+        rollout_batch_indices=None,
+        snapshot_load_suffix: str = "",
+        turns_json=None,
+    ) -> Tuple[List[str], List[Memory], MemoryManager]:
         """Load memory snapshots before multi-turn generation and generate memory-augmented prompts for each sample.
         
         Args:
@@ -185,12 +245,25 @@ class MultiAgentRollout:
                 conv_id = sample_ids[i]
                 chunk_id = chunk_ids[i]
                 epoch = epochs[i]
+                index_in_batch = (
+                    self._scalar_int(rollout_batch_indices[i])
+                    if rollout_batch_indices is not None
+                    else -1
+                )
+                epoch = self._scalar_int(epoch)
                 
                 # Load memory from previous chunk if it exists
                 if chunk_id > 1:  # chunk_id starts from 1
                     prev_chunk_id = chunk_id - 1
                     # Load the memory snapshot that the previous chunk_id had saved as our starting memory state
-                    loaded_memory = shared_manager.get_snapshot(conv_id, prev_chunk_id, epoch, split)
+                    loaded_memory = shared_manager.get_snapshot(
+                        conv_id,
+                        prev_chunk_id,
+                        epoch,
+                        split,
+                        index_in_batch=index_in_batch,
+                        snapshot_suffix=snapshot_load_suffix,
+                    )
                     if loaded_memory is not None:
                         conv_memories.append(loaded_memory)
                         # print(f"Loaded memory for conv {conv_id} from chunk {prev_chunk_id}")
@@ -206,6 +279,7 @@ class MultiAgentRollout:
         
         # Store prompts for each sample
         prompts = []
+        date_facts = date_rewritten = date_recovered = 0
         
         # Generate prompts using the memories (either loaded or provided)
         for i in range(len(sample_ids)):
@@ -215,6 +289,19 @@ class MultiAgentRollout:
             else:
                 # remove the _parse_success key from facts_data
                 facts_data.pop("_parse_success", None)
+
+            # Relative dates -> absolute, before the memory manager sees the facts.
+            # Only the manager's input changes; the extractor's own history does not.
+            if turns_json is not None and os.environ.get("REMA_DATE_NORMALIZE", "0") == "1":
+                raw_facts = facts_data.get("facts", [])
+                if isinstance(raw_facts, list):
+                    turns = turns_json[i]
+                    if isinstance(turns, str):
+                        turns = json.loads(turns)
+                    facts_data["facts"], date_stats = normalize_facts(raw_facts, turns)
+                    date_rewritten += date_stats["rewritten"]
+                    date_recovered += date_stats["recovered"]
+                    date_facts += len(raw_facts)
 
             # print(f"idx: {i} - Generating memory prompt for conv {sample_ids[i]}, with {len(conv_memories)} pre-loaded memories, with {len(facts_data.get('facts', []))} facts")
             prompt = generate_memory_prompt_using_facts(
@@ -227,6 +314,8 @@ class MultiAgentRollout:
 
             prompts.append(prompt)
 
+        if date_facts:
+            print(f"[date] facts {date_facts} rewritten {date_rewritten} recovered {date_recovered}", flush=True)
         return prompts, conv_memories, shared_manager
 
     def _apply_chat_template(self, chat_lst: List[List[Dict[str, str]]],
@@ -411,7 +500,7 @@ class MultiAgentRollout:
                             "stop_reason":
                             "completion_token_exceeded",
                         })
-                        # update conversation history for reasoning agent
+                        chat_lst[i].append({"role": "assistant", "content": ""})
                         conversation_history[agent_roles[1]][idx] = chat_lst[i]
                     else:
                         if i_turn == 0:
@@ -464,6 +553,9 @@ class MultiAgentRollout:
         num_gen_tokens = unpad_output.non_tensor_batch[
             "gen_response_lengths"].tolist()
         stop_reasons = unpad_output.non_tensor_batch["stop_reasons"].tolist()
+        prompt_lens = prompt_proto.batch["attention_mask"].sum(dim=1).tolist()
+        print(f"[length] generated {len(stop_reasons)} cut {sum(r == 'length' for r in stop_reasons)} "
+              f"max_prompt {max(prompt_lens)} max_response {max(num_gen_tokens)}", flush=True)
 
         # return output_text_clean, num_gen_tokens, stop_reasons, resp_lens
         return vllm_output_text, num_gen_tokens, stop_reasons, resp_lens
@@ -657,6 +749,10 @@ class MultiAgentRollout:
                 #     conversation_history[role][idx] = chat
 
                 # Generate responses for current role
+                if role == agent_roles[0] and prompts.meta_info.get(
+                    "freeze_abstractor", False
+                ):
+                    prompt_proto.meta_info["do_sample"] = False
                 current_outputs, num_gen_tokens, stop_reasons, resp_lens = (
                     self._generate_role_responses(
                         rollout=self.rollout_wg_dict[role],
@@ -664,7 +760,16 @@ class MultiAgentRollout:
                         tokenizer=tokenizers[role],
                         response_length=response_length,
                     ))
-                
+
+                # GPT-OSS: drop the analysis channel before the output is parsed
+                # into memory ops or stored in history (Qwen outputs are untouched).
+                if _is_harmony_tokenizer(tokenizers[role]):
+                    stripped = [_strip_harmony_reasoning(o) for o in current_outputs]
+                    current_outputs = [s for s, _ in stripped]
+                    no_final = sum(1 for _, ok in stripped if not ok)
+                    print(f"  [harmony] kept final answer for {len(stripped) - no_final}/{len(stripped)} "
+                          f"samples; {no_final} truncated before final")
+
                 if role == agent_roles[0]:
                     # Update executor questions for next role
                     print(f"  Updating executor questions for next role...")
@@ -674,7 +779,19 @@ class MultiAgentRollout:
                     # Filter ALL inputs to unfinished samples
                     unfinished_sample_ids = [prompts.non_tensor_batch["sample_id"][idx] for idx in unfinished_indices]
                     unfinished_chunk_ids = [prompts.non_tensor_batch["chunk_id"][idx] for idx in unfinished_indices]
-                    unfinished_epochs = [prompts.batch["epoch"][idx] for idx in unfinished_indices]
+                    unfinished_epochs = [
+                        self._scalar_int(prompts.batch["epoch"][idx])
+                        for idx in unfinished_indices
+                    ]
+                    load_rollout_indices = (
+                        prompts.batch["source_rollout_idx"]
+                        if "source_rollout_idx" in prompts.batch
+                        else prompts.batch["rollout_idx"]
+                    )
+                    unfinished_rollout_indices = [
+                        self._scalar_int(load_rollout_indices[idx])
+                        for idx in unfinished_indices
+                    ]
                     unfinished_conv_memories = None
                     if conv_memories is not None:
                         unfinished_conv_memories = [conv_memories[idx] for idx in unfinished_indices]
@@ -687,6 +804,14 @@ class MultiAgentRollout:
                         epochs=unfinished_epochs,
                         split=prompts.meta_info["split"],
                         conv_memories=unfinished_conv_memories,
+                        rollout_batch_indices=unfinished_rollout_indices,
+                        snapshot_load_suffix=prompts.meta_info.get(
+                            "memory_load_snapshot_suffix", ""
+                        ),
+                        turns_json=[
+                            prompts.non_tensor_batch["turns_json"][idx]
+                            for idx in unfinished_indices
+                        ],
                     )
                     
                     # Rebuild full arrays for next iteration
@@ -776,15 +901,36 @@ class MultiAgentRollout:
                     conv_memories[i],
                     conv_id,
                     chunk_id,
-                    prompts.batch["epoch"][i],
+                    self._scalar_int(prompts.batch["epoch"][i]),
                     prompts.meta_info["split"],
-                    index_in_batch=global_idx
+                    index_in_batch=self._scalar_int(global_idx),
+                    snapshot_suffix=prompts.meta_info.get(
+                        "memory_snapshot_suffix", ""
+                    ),
                 )
                 # print(f"Saved memory snapshot for conv {conv_id}, chunk {chunk_id} at global index {global_idx}")
+
+        # memory bank size after this chunk (logged by selector Stage 2)
+        mem_op_stats['bank_size'] = [
+            len(m.memories) if m is not None else 0
+            for m in (conv_memories if conv_memories is not None else [None] * batch_size)
+        ]
 
         # use the last output of each agent as latest output response
         latest_outputs = [h[-1]["content"] for h in history]
         return latest_outputs, conversation_history, conv_memories, shared_manager, mem_op_stats
+
+    @staticmethod
+    def _scalar_int(value) -> int:
+        if isinstance(value, torch.Tensor):
+            if value.numel() != 1:
+                raise TypeError("expected scalar integer tensor")
+            return int(value.item())
+        if isinstance(value, np.ndarray):
+            if value.size != 1:
+                raise TypeError("expected scalar integer array")
+            return int(value.reshape(-1)[0])
+        return int(value)
 
     def _execute_memory_operations(
         self,
@@ -827,19 +973,6 @@ class MultiAgentRollout:
         sample_ids = prompt_data.non_tensor_batch["sample_id"]
         chunk_ids = prompt_data.non_tensor_batch["chunk_id"]
         turns_json = prompt_data.non_tensor_batch["turns_json"]
-        memops_path = memory_ops_dump_path(prompt_data.meta_info.get("split", "unknown"))
-
-        def _memops_meta(idx):
-            meta = {
-                'split': prompt_data.meta_info.get("split", "unknown"),
-                'conv_id': str(sample_ids[idx]),
-                'chunk_id': int(chunk_ids[idx]),
-                'turn': None,
-            }
-            for key in ("epoch", "rollout_idx"):
-                if key in prompt_data.batch.keys():
-                    meta[key] = int(prompt_data.batch[key][idx])
-            return meta
         
         # If unfinished_indices not provided, assume all samples
         if unfinished_indices is None:
@@ -872,8 +1005,6 @@ class MultiAgentRollout:
             # If JSON parsing failed, reward is 0
             if not json_parse_success:
                 rewards.append(0.0)
-                if memops_path:
-                    dump_memory_ops(memops_path, _memops_meta(idx), None, None, None, memories[idx], response_text)
                 continue
             
             # Attach turn metadata
@@ -885,13 +1016,8 @@ class MultiAgentRollout:
             # Record the parsed operations for downstream evaluation / judging
             memory_operations_per_sample[idx] = operations # list of dicts
 
-            # Pre-op contents so UPDATE/DELETE records show what they replaced
-            before = memory_snapshot_contents(memories[idx]) if memops_path else None
-
             # Execute operations (even if empty list)
             result = shared_manager.execute_batch(memories[idx], operations)
-            if memops_path:
-                dump_memory_ops(memops_path, _memops_meta(idx), operations, result, before, memories[idx])
             
             total_ops = result.get("total_commands", 0)
             successful_ops = result.get("successful", 0)
@@ -1093,6 +1219,8 @@ class MultiAgentRollout:
             non_tensor_batch["mem_insert_total"] = np.array(mem_op_stats['insert_total'], dtype=object)
             non_tensor_batch["mem_delete_total"] = np.array(mem_op_stats['delete_total'], dtype=object)
             non_tensor_batch["mem_update_total"] = np.array(mem_op_stats['update_total'], dtype=object)
+            if 'bank_size' in mem_op_stats:
+                non_tensor_batch["mem_bank_size"] = np.array(mem_op_stats['bank_size'], dtype=object)
             # print(f"  Added memory operation statistics to non_tensor_batch (batch_size={len(mem_op_stats['insert_successful'])})")
 
         padded_history = _pad_history(history, 2 * self.config.max_num_turns)
@@ -1127,7 +1255,7 @@ class MultiAgentRollout:
         conversation_history: Dict[str, List[List[Dict[str, str]]]],
         agent_roles: List[str],
         last_round_responses: List[Dict[str, str]],
-        tokenizer: PreTrainedTokenizer,
+        tokenizers: Dict[str, PreTrainedTokenizer],
         tensor_dict: Dict[str, torch.tensor],
         final_output: DataProto,
     ):
@@ -1174,6 +1302,7 @@ class MultiAgentRollout:
 
         # 4. check input_ids
         for i_role, role in enumerate(agent_roles):
+            tokenizer = tokenizers[role]
             role_tensor_dict = tensor_dict[role]
             for i in range(len(role_tensor_dict["input_ids"])):
                 input_ids = role_tensor_dict["input_ids"][i]
@@ -1183,23 +1312,40 @@ class MultiAgentRollout:
                 stop_reasons = role_tensor_dict["stop_reasons"][i]
                 num_turn = final_output.non_tensor_batch["num_turns"][i]
 
-                query_response = tokenizer.decode(input_ids[attention_mask == 1].tolist())
-                raw_query_response = tokenizer.apply_chat_template(
-                    conversation_history[role][i], 
-                    add_generation_prompt=True, 
-                    padding=True, 
-                    truncation=False, 
-                    max_length=None, 
-                    tokenize=False, 
-                ) # + last_round_responses[i][role]
+                expected_input_ids = _conversation_input_ids(
+                    conversation_history[role][i],
+                    tokenizer,
+                )
+                actual_input_ids = input_ids[attention_mask == 1].tolist()
                 
                 assert step_ids.max() == num_turn - 1 or stop_reasons[num_turn - 1] != 0, \
                     f"{step_ids.max()} != {num_turn - 1} or {stop_reasons[num_turn - 1]} != 0"
 
-                # FIXME: tokenizer has some issues on decode and encode unicode chars.
-
-                assert normalize_text(query_response) == normalize_text(raw_query_response), \
-                    f"'{query_response}' != '{raw_query_response}'"
+                if (
+                    actual_input_ids != expected_input_ids
+                    and len(actual_input_ids) == attention_mask.numel()
+                    and expected_input_ids[:len(actual_input_ids)] == actual_input_ids
+                ):
+                    # over-long conversation clipped to prompt+response length in
+                    # _build_tensor_dict; already reported there, not a bug
+                    continue
+                if actual_input_ids != expected_input_ids:
+                    mismatch_index = next(
+                        (
+                            index
+                            for index, (actual, expected) in enumerate(
+                                zip(actual_input_ids, expected_input_ids)
+                            )
+                            if actual != expected
+                        ),
+                        min(len(actual_input_ids), len(expected_input_ids)),
+                    )
+                    raise AssertionError(
+                        f"input token mismatch for role {role!r}, sample {i}: "
+                        f"actual length {len(actual_input_ids)}, "
+                        f"expected length {len(expected_input_ids)}, "
+                        f"first mismatch at token {mismatch_index}"
+                    )
                 for i_turn in range(num_turn):
                     turn_labels = labels[step_ids == i_turn]
                     if stop_reasons[i_turn] == 0:
@@ -1306,7 +1452,7 @@ class MultiAgentRollout:
                     conversation_history=conversation_history,
                     agent_roles=agent_roles,
                     last_round_responses=last_round_responses,
-                    tokenizer=tokenizers[agent_roles[0]],
+                    tokenizers=tokenizers,
                     tensor_dict=tensor_dict,
                     final_output=final_output,
                 )

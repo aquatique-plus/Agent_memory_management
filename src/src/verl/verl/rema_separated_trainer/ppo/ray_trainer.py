@@ -438,11 +438,16 @@ class RayReMASeparatedTrainer(object):
                  ray_worker_group_cls: RayWorkerGroup = RayWorkerGroup,
                  processor=None,
                  reward_fn=None,
-                 val_reward_fn=None):
+                 val_reward_fn=None,
+                 role_tokenizers: Optional[Dict[str, object]] = None):
 
         # assert torch.cuda.is_available(), 'cuda must be available on driver'
 
         self.tokenizer = tokenizer
+        self.role_tokenizers = role_tokenizers or {
+            "meta_thinking": tokenizer,
+            "reasoning": tokenizer,
+        }
         self.processor = processor
         self.config = config
         self.reward_fn = reward_fn
@@ -495,7 +500,7 @@ class RayReMASeparatedTrainer(object):
     def _validate_config(self):
         config = self.config
         # number of GPUs total
-        n_gpus = config.trainer.n_gpus_per_node * config.trainer.nnodes
+        n_gpus = (config.trainer.get("agent1_n_gpus") or config.trainer.n_gpus_per_node) * config.trainer.nnodes
 
         # 1. Check total batch size for data correctness
         real_train_batch_size = config.data.train_batch_size * config.actor_rollout_ref.rollout.n
@@ -633,8 +638,10 @@ class RayReMASeparatedTrainer(object):
             train_batch_sampler = ChunkBatchSampler(
                 dataset=self.train_dataset,
                 batch_size=self.config.data.train_batch_size,
-                drop_last=False,  # Not needed since pad_incomplete=True always creates full batches
-                pad_incomplete=True  # Pad training batches with repeats (acts like extra rollouts)
+                drop_last=False,
+                pad_incomplete=not self.config.trainer.get(
+                    "selector_stage2", {}
+                ).get("enabled", False),
             )
         
             self.train_dataloader = StatefulDataLoader(
@@ -691,6 +698,15 @@ class RayReMASeparatedTrainer(object):
 
         if self.config.trainer.total_training_steps is not None:
             total_training_steps = self.config.trainer.total_training_steps
+        if self.config.trainer.get("selector_stage2", {}).get("enabled", False):
+            selector_steps = self.config.trainer.get(
+                "selector_stage2", {}
+            ).get("total_training_steps")
+            total_training_steps = (
+                selector_steps
+                if selector_steps is not None
+                else self.config.trainer.total_epochs
+            )
 
         self.total_training_steps = total_training_steps
         print(f'Total training steps: {self.total_training_steps}')
@@ -878,7 +894,7 @@ class RayReMASeparatedTrainer(object):
                 
                 # Compute rewards for finished conversations
                 print(f"[VALIDATE BATCH {batch_idx + 1}] Computing rewards for finished conversations...")
-                reward_tensor = self.val_reward_fn(finished_test_batch)
+                reward_tensor = self.val_reward_fn(finished_test_batch, compression_penalty=0.0)
                 print(f"[VALIDATE BATCH {batch_idx + 1}] Reward tensor keys: {list(reward_tensor.keys())}")
                 
                 reward_tensor_lst.append(reward_tensor['reasoning_turn_level_reward'])
@@ -1013,17 +1029,46 @@ class RayReMASeparatedTrainer(object):
             resource_pool = self.resource_pool_manager.get_resource_pool(Role.Agent0_ActorRollout)
             agent0_config = copy.deepcopy(self.config.actor_rollout_ref)
             agent0_config.model.path = self.config.algorithm.switch_agent.model_paths[0]
+            if self.config.trainer.get("agent0_tp"):
+                agent0_config.rollout.tensor_model_parallel_size = self.config.trainer.agent0_tp
+            selector_stage2 = self.config.trainer.get("selector_stage2", {})
+            train_reasoning_actor = bool(
+                selector_stage2.get("train_reasoning_actor", True)
+            )
+            agent0_role = "actor_rollout"
+            self._rollout_only_roles = set()
+            if selector_stage2.get("enabled", False):
+                # Fact extractor (meta_thinking) is always frozen in selector
+                # Stage 2: inference-only vLLM, no FSDP actor/optimizer.
+                agent0_role = "rollout"
+                agent0_config.rollout.selector_inference_only = True
+                agent0_config.rollout.enable_sleep_mode = False
+                agent0_config.rollout.gpu_memory_utilization = selector_stage2.get(
+                    "agent0_gpu_memory_utilization", 0.2)
+                self._rollout_only_roles.add("meta_thinking")
             actor_rollout_cls = RayClassWithInitArgs(cls=self.role_worker_mapping[Role.Agent0_ActorRollout],
                                                      config=agent0_config,
-                                                     role='actor_rollout')
+                                                     role=agent0_role)
             self.resource_pool_to_cls[resource_pool]['agent0_actor_rollout'] = actor_rollout_cls
 
             resource_pool = self.resource_pool_manager.get_resource_pool(Role.Agent1_ActorRollout)
             agent1_config = copy.deepcopy(self.config.actor_rollout_ref)
             agent1_config.model.path = self.config.algorithm.switch_agent.model_paths[1]
+            if self.config.trainer.get("agent1_tp"):
+                agent1_config.rollout.tensor_model_parallel_size = self.config.trainer.agent1_tp
+            agent1_role = "actor_rollout"
+            if selector_stage2.get("enabled", False):
+                # was hardcoded 0.85; GPUs are shared with the answer server / other jobs
+                agent1_config.rollout.gpu_memory_utilization = selector_stage2.get(
+                    "agent1_gpu_memory_utilization", 0.65)
+            if selector_stage2.get("enabled", False) and not train_reasoning_actor:
+                agent1_role = "rollout"
+                agent1_config.rollout.selector_inference_only = True
+                agent1_config.rollout.enable_sleep_mode = False
+                self._rollout_only_roles.add("reasoning")
             actor_rollout_cls = RayClassWithInitArgs(cls=self.role_worker_mapping[Role.Agent1_ActorRollout],
                                                      config=agent1_config,
-                                                     role='actor_rollout')
+                                                     role=agent1_role)
             self.resource_pool_to_cls[resource_pool]['agent1_actor_rollout'] = actor_rollout_cls
         else:
             raise NotImplementedError
@@ -1084,7 +1129,7 @@ class RayReMASeparatedTrainer(object):
 
         self.multi_agent_rollout = MultiAgentRollout(
             self.config.actor_rollout_ref.rollout,
-            {'meta_thinking': self.tokenizer, 'reasoning': self.tokenizer},
+            self.role_tokenizers,
             self.actor_rollout_wg,
         )
 
@@ -1096,6 +1141,8 @@ class RayReMASeparatedTrainer(object):
         print(f'local_global_step_folder: {local_global_step_folder}')
         import gc; gc.collect()
         for role, wg in self.actor_rollout_wg.items():
+            if role in getattr(self, "_rollout_only_roles", ()):
+                continue  # frozen inference-only worker: nothing to save
             actor_local_path = os.path.join(local_global_step_folder, f'{role}/actor')
 
             actor_remote_path = None if self.config.trainer.default_hdfs_dir is None else os.path.join(
@@ -1167,6 +1214,8 @@ class RayReMASeparatedTrainer(object):
 
         # load actor
         for role, wg in self.actor_rollout_wg.items():
+            if role in getattr(self, "_rollout_only_roles", ()):
+                continue  # frozen inference-only worker: nothing to load
             actor_path = os.path.join(global_step_folder, f'{role}/actor')
             wg.load_checkpoint(actor_path,
                                 del_local_after_load=self.config.trainer.del_local_ckpt_after_load)
@@ -1205,26 +1254,28 @@ class RayReMASeparatedTrainer(object):
                                                     partitions=global_partition_lst,
                                                     prefix=logging_prefix)
         metrics.update(global_balance_stats)
+        return global_idx
         
     
     def multi_turn_generate_sequences(self, gen_batch: DataProto):
         agent_roles = gen_batch.meta_info['agent_roles']
-        dummy_batch = DataProto.from_dict(
-            {'dummy_tensor': torch.arange(0, len(gen_batch.batch))}
-        )
-        for agent_role, wg in self.actor_rollout_wg.items():
-            assert agent_role in agent_roles, f'{agent_roles=}, {agent_role=}'
-            wg.enter_generate_context(dummy_batch)            
-        
-        
-        try: 
-            output = self.multi_agent_rollout.generate(gen_batch)
-        except Exception as e:
-            raise e
-        finally:
+        entered_groups = []
+        try:
             for agent_role, wg in self.actor_rollout_wg.items():
-                wg.exit_generate_context(dummy_batch)      
-    
+                assert agent_role in agent_roles, f'{agent_roles=}, {agent_role=}'
+                # This control-only batch is sharded across every worker, even
+                # when the actual local-rollout batch contains a single sample.
+                context_batch = DataProto.from_dict(
+                    {'dummy_tensor': torch.arange(wg.world_size)}
+                )
+                wg.enter_generate_context(context_batch)
+                entered_groups.append((wg, context_batch))
+
+            output = self.multi_agent_rollout.generate(gen_batch)
+        finally:
+            for wg, context_batch in reversed(entered_groups):
+                wg.exit_generate_context(context_batch)
+
         return output
 
     def _update_current_train_agent(self, epoch: int = None) -> None:
@@ -1266,6 +1317,42 @@ class RayReMASeparatedTrainer(object):
         The driver process only need to call the compute functions of the worker group through RPC to construct the PPO dataflow.
         The light-weight advantage computation is done on the driver process.
         """
+        # Eval-only (REMA_EVAL_ONLY=1): run the validation loop once on data.val_files
+        # (e.g. the held-out test split) with the loaded model_paths, write the
+        # metrics to $REMA_EVAL_OUT and return. No training, no checkpoint loading.
+        if os.environ.get("REMA_EVAL_ONLY", "0") == "1":
+            self.global_steps = 0
+            metrics = self._validate()
+            metrics = {k: (float(v) if hasattr(v, "__float__") else v) for k, v in metrics.items()}
+            pprint(f"[eval-only] metrics: {metrics}")
+            out = os.environ.get("REMA_EVAL_OUT")
+            if out:
+                os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+                with open(out, "w") as f:
+                    json.dump({"model_paths": list(self.config.algorithm.switch_agent.model_paths),
+                               "val_files": str(self.config.data.val_files),
+                               "max_num_turns": int(self.config.actor_rollout_ref.rollout.max_num_turns),
+                               "max_prompt_length": int(self.config.data.max_prompt_length),
+                               "max_response_length": int(self.config.data.max_response_length),
+                               "settings": {k: v for k, v in os.environ.items() if k in (
+                                   "REMA_DATE_NORMALIZE", "REMA_SHOW_UPDATE_DATES", "REMA_DEDUP", "ANSWER_MODEL",
+                                   "ANSWER_AGENT_MAX_PROMPT_TOKENS", "ANSWER_AGENT_MAX_TOKENS")},
+                               "metrics": metrics}, f, indent=2)
+                print(f"[eval-only] wrote {out}")
+            return metrics
+
+        selector_config = self.config.trainer.get("selector_stage2", {})
+        if selector_config.get("enabled", False):
+            import sys
+            from pathlib import Path
+
+            project_root = Path(__file__).resolve().parents[6]
+            if str(project_root) not in sys.path:
+                sys.path.insert(0, str(project_root))
+            from selector_pipeline.separated_trainer import fit_selector_stage2
+
+            return fit_selector_stage2(self)
+
         from verl.utils.tracking import Tracking
         from omegaconf import OmegaConf
 

@@ -3,15 +3,8 @@ import os
 import json
 import hashlib
 import threading
-import google.generativeai as genai
-from together import Together
 from filelock import FileLock
 from typing import List
-
-try:
-    from openai import OpenAI
-except ImportError:
-    OpenAI = None
 
 # --------------------------
 # Configuration
@@ -23,13 +16,28 @@ if JUDGE_PROVIDER not in {"gemini", "together", "openai"}:
         "JUDGE_PROVIDER must be set to one of: gemini, together, openai"
     )
 
+genai = None
+Together = None
+OpenAI = None
+if JUDGE_PROVIDER == "gemini":
+    try:
+        import google.generativeai as genai
+    except ImportError as exc:
+        raise ImportError("JUDGE_PROVIDER='gemini' requires google-generativeai.") from exc
+elif JUDGE_PROVIDER == "together":
+    try:
+        from together import Together
+    except ImportError as exc:
+        raise ImportError("JUDGE_PROVIDER='together' requires the together package.") from exc
+elif JUDGE_PROVIDER == "openai":
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        raise ImportError("JUDGE_PROVIDER='openai' requires openai>=1.5.0.") from exc
+
 GEMINI_JUDGE_MODEL = os.getenv("GEMINI_JUDGE_MODEL", "gemini-2.5-flash-lite")
 TOGETHER_JUDGE_MODEL = os.getenv("TOGETHER_JUDGE_MODEL", "openai/gpt-oss-120b")
 OPENAI_JUDGE_MODEL = os.getenv("OPENAI_JUDGE_MODEL", "gpt-4o-mini")
-# Answer-agent length limits (openai provider). The prompt limit uses vLLM's truncate_prompt_tokens
-# (keeps the last N tokens), so it is only sent to self-hosted vLLM servers, not api.openai.com.
-ANSWER_AGENT_MAX_TOKENS = int(os.getenv("ANSWER_AGENT_MAX_TOKENS", "1024"))
-ANSWER_AGENT_MAX_PROMPT_TOKENS = int(os.getenv("ANSWER_AGENT_MAX_PROMPT_TOKENS", "12288"))
 
 CACHE_DIR = os.getenv("OPENAI_CACHE_DIR", ".")  # Keep same cache dir for compatibility
 MAIN_CACHE_FILE = os.path.join(CACHE_DIR, "judge_cache.json")
@@ -45,9 +53,6 @@ if os.path.exists(PROCESS_CACHE_FILE):
         JUDGE_CACHE = json.load(f)
 else:
     JUDGE_CACHE = {}
-
-# OpenAI client (commented out)
-# client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
 
 # Initialize clients based on selected provider
 if JUDGE_PROVIDER == "gemini":
@@ -81,6 +86,57 @@ else:
     raise ValueError(f"Unsupported JUDGE_PROVIDER='{JUDGE_PROVIDER}'. Expected one of: gemini, together, openai")
 
 
+# --------------------------
+# Answer agent (separate from the LLM judge)
+# --------------------------
+# The QA reward asks an LLM to answer questions from memory and scores the
+# answer with F1. Historically that call reused the judge client. Setting
+# ANSWER_PROVIDER routes it to its own OpenAI-compatible server instead
+# (e.g. a local vLLM serving gpt-oss-120b), leaving JUDGE_* for the judge.
+ANSWER_PROVIDER = os.getenv("ANSWER_PROVIDER", "").strip().lower()
+ANSWER_MODEL = os.getenv("ANSWER_MODEL", "").strip()
+# Length limits of the answer agent (reasoning counts as output). Longer prompts are
+# truncated by vLLM (it keeps the end of the prompt) instead of failing the request.
+ANSWER_MAX_PROMPT_TOKENS = int(os.getenv("ANSWER_AGENT_MAX_PROMPT_TOKENS", "0") or 0)
+ANSWER_MAX_TOKENS = int(os.getenv("ANSWER_AGENT_MAX_TOKENS", "0") or 0)
+answer_clients = None
+if ANSWER_PROVIDER:
+    if ANSWER_PROVIDER != "openai":
+        raise ValueError("ANSWER_PROVIDER currently supports only 'openai' (OpenAI-compatible server)")
+    from openai import OpenAI as _AnswerOpenAI
+    _answer_urls = [u.strip() for u in os.environ.get("ANSWER_BASE_URLS", "").split(",") if u.strip()]
+    if not _answer_urls or not ANSWER_MODEL:
+        raise ValueError("ANSWER_PROVIDER='openai' requires ANSWER_BASE_URLS and ANSWER_MODEL")
+    answer_clients = [
+        _AnswerOpenAI(api_key=os.environ.get("ANSWER_API_KEY", "EMPTY"), base_url=url)
+        for url in _answer_urls
+    ]
+    print(f"[judge_llm] Answer agent: {ANSWER_MODEL} via {len(answer_clients)} server(s)")
+
+
+def _call_answer_api(prompt: str, attempt: int = 0) -> str:
+    client = answer_clients[attempt % len(answer_clients)]
+    limits = {}
+    if ANSWER_MAX_TOKENS > 0:
+        limits["max_tokens"] = ANSWER_MAX_TOKENS
+    if ANSWER_MAX_PROMPT_TOKENS > 0:
+        limits["extra_body"] = {"truncate_prompt_tokens": ANSWER_MAX_PROMPT_TOKENS}
+    response = client.chat.completions.create(
+        model=ANSWER_MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.0,
+        top_p=1.0,
+        **limits,
+    )
+    if response.choices[0].finish_reason == "length":
+        print("[answer agent] output reached its token limit")
+    used = getattr(response.usage, "prompt_tokens", 0) or 0
+    if ANSWER_MAX_PROMPT_TOKENS > 0 and used >= ANSWER_MAX_PROMPT_TOKENS:
+        print("[answer agent] prompt reached its token limit")
+    # Final answer only; never fall back to the reasoning trace.
+    return (response.choices[0].message.content or "").strip()
+
+
 def _call_judge_api(prompt: str, attempt: int = 0) -> str:
     """Call selected provider with deterministic generation settings."""
     if JUDGE_PROVIDER == "gemini":
@@ -106,17 +162,11 @@ def _call_judge_api(prompt: str, attempt: int = 0) -> str:
 
     if JUDGE_PROVIDER == "openai":
         client_idx = attempt % len(openai_clients)
-        client = openai_clients[client_idx]
-        extra_body = None
-        if "api.openai.com" not in str(client.base_url):
-            extra_body = {"truncate_prompt_tokens": ANSWER_AGENT_MAX_PROMPT_TOKENS}
-        response = client.chat.completions.create(
+        response = openai_clients[client_idx].chat.completions.create(
             model=OPENAI_JUDGE_MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.0,
             top_p=1.0,
-            max_tokens=ANSWER_AGENT_MAX_TOKENS,
-            extra_body=extra_body,
         )
         msg = response.choices[0].message
         content = msg.content or getattr(msg, "reasoning", None) or ""
@@ -258,9 +308,25 @@ def judge_with_llm(prompt: str) -> str:
     Call selected LLM provider deterministically and cache the output.
     Merges per-process cache to main cache every N new entries.
     """
-    global _NEW_ENTRIES_COUNT
+    return _cached_llm_call(_hash_prompt(prompt), prompt, _call_judge_api)
 
-    key = _hash_prompt(prompt)
+
+def answer_with_llm(prompt: str) -> str:
+    """Answer-agent call. Uses ANSWER_* if configured, else falls back to the judge."""
+    if answer_clients is None:
+        return judge_with_llm(prompt)
+    # Model name is part of the key so cached answers from another model
+    # (e.g. an earlier gpt-4o-mini run) are never reused.
+    tag = ANSWER_MODEL
+    if ANSWER_MAX_TOKENS > 0 or ANSWER_MAX_PROMPT_TOKENS > 0:
+        # answers under other limits (e.g. cut-off ones) are not reused either
+        tag += f"::{ANSWER_MAX_PROMPT_TOKENS}/{ANSWER_MAX_TOKENS}"
+    key = _hash_prompt(f"answer::{tag}::{prompt}")
+    return _cached_llm_call(key, prompt, _call_answer_api)
+
+
+def _cached_llm_call(key: str, prompt: str, call_fn) -> str:
+    global _NEW_ENTRIES_COUNT
 
     # Thread-safe: check cache with lock
     with _CACHE_LOCK:
@@ -273,7 +339,7 @@ def judge_with_llm(prompt: str) -> str:
     result = ""
     for attempt in range(max_retries):
         try:
-            result = _call_judge_api(prompt, attempt=attempt)
+            result = call_fn(prompt, attempt=attempt)
             break
         except Exception as e:
             print(f"[judge error] Attempt {attempt+1}/{max_retries} failed: {e}")
