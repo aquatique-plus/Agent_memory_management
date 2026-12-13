@@ -2,6 +2,7 @@
 import os
 import json
 import hashlib
+import itertools
 import threading
 import google.generativeai as genai
 from together import Together
@@ -74,6 +75,7 @@ elif JUDGE_PROVIDER == "openai":
     if not _base_urls:
         raise ValueError("JUDGE_PROVIDER='openai' requires JUDGE_BASE_URLS to be set to a non-empty comma-separated list of server URLs.")
     openai_clients = [OpenAI(api_key=_judge_api_key, base_url=url) for url in _base_urls]
+    _openai_rr = itertools.count()  # next() is atomic under the GIL, safe across judge threads
     print(f"[judge_llm] Using OpenAI provider with {len(openai_clients)} server(s)")
     gemini_model = None
     together_clients = None
@@ -105,7 +107,8 @@ def _call_judge_api(prompt: str, attempt: int = 0) -> str:
         return (response.choices[0].message.content or "").strip()
 
     if JUDGE_PROVIDER == "openai":
-        client_idx = attempt % len(openai_clients)
+        # Round-robin per call (was `attempt % n`, which sent every first attempt to server 0).
+        client_idx = next(_openai_rr) % len(openai_clients)
         client = openai_clients[client_idx]
         extra_body = None
         if "api.openai.com" not in str(client.base_url):

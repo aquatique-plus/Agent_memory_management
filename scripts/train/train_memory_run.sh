@@ -18,6 +18,13 @@ if [ "$ANSWER_AGENT_TIMESHARE" != "1" ]; then
     : "${SERVER_NODE:?}" "${SERVER_SRUN_ARGS:?}"
 fi
 POLICY_EXTRA_FLAGS=${POLICY_EXTRA_FLAGS:-}
+# Variance-based session selector for LoGo-GRPO local rerollouts (rema_trainer/ppo/session_selector.py).
+# 0 = original random coin flip (baseline), 1 = variance selector
+VARIANCE_SELECTOR=${VARIANCE_SELECTOR:-0}
+SELECTOR_EXTRA_FLAGS=${SELECTOR_EXTRA_FLAGS:-}   # e.g. "+actor_rollout_ref.rollout.inner_select_new_from=8"
+# Optional {conv: [session ids]} JSON passed to data_preprocess.py --session_ids_json (custom stage sessions)
+SESSION_IDS_JSON=${SESSION_IDS_JSON:-}
+SKIP_FINAL_TEST=${SKIP_FINAL_TEST:-0}
 
 TRAIN_SCRIPTS=/gpfs/radev/project/q_chen/wf287/memory_r2/scripts/train
 REPO=/gpfs/radev/project/q_chen/wf287/memory_r2/src
@@ -36,7 +43,20 @@ mkdir -p "$LOG_DIR"
 # 1) gpt-oss-120b answer agent (launched as its own srun step on $SERVER_NODE,
 #    or in timeshare mode by the trainer itself on the policy GPUs)
 # ---------------------------------------------------------------------------
-VLLM_JUDGE_MODEL=openai/gpt-oss-120b
+# AA_MODEL_PATH set: serve that model instead of gpt-oss-120b, one vLLM server per GPU from the conda env
+# (scripts/train/vllm_server_aa.sh). For TEST_ONLY=1 evaluation with a trained answer agent.
+AA_MODEL_PATH=${AA_MODEL_PATH:-}
+if [ -n "$AA_MODEL_PATH" ]; then
+    VLLM_JUDGE_MODEL=$AA_MODEL_PATH
+    VLLM_TENSOR_PARALLEL=1
+    SERVER_SCRIPT=vllm_server_aa.sh
+    export AA_MODEL_PATH AA_CONDA_ENV=$GPFS_CONDA_ENV
+    export ANSWER_AGENT_MAX_TOKENS=${ANSWER_AGENT_MAX_TOKENS:-1024}
+    echo "[train] answer agent: $AA_MODEL_PATH (dtype ${AA_DTYPE:-bfloat16}), not gpt-oss"
+else
+    VLLM_JUDGE_MODEL=openai/gpt-oss-120b
+    SERVER_SCRIPT=vllm_server_gpt_oss.sh
+fi
 export VLLM_TENSOR_PARALLEL
 export VLLM_BASE_PORT=$((20000 + JOB_ID % 10000))
 export SERVER_LOG_DIR=$LOG_DIR
@@ -60,7 +80,7 @@ if [ "$ANSWER_AGENT_TIMESHARE" = "1" ]; then
 else
     echo "[train] job=$JOB_ID policy GPUs=$N_POLICY_GPUS answer-agent node=$SERVER_NODE"
     srun $SERVER_SRUN_ARGS \
-        bash "$TRAIN_SCRIPTS/vllm_server_gpt_oss.sh" > "$LOG_DIR/gpt_oss_launcher.log" 2>&1 &
+        bash "$TRAIN_SCRIPTS/$SERVER_SCRIPT" > "$LOG_DIR/gpt_oss_launcher.log" 2>&1 &
     SERVER_PID=$!
 fi
 
@@ -164,7 +184,7 @@ export ANSWER_AGENT_MAX_PROMPT_TOKENS=${ANSWER_AGENT_MAX_PROMPT_TOKENS:-12288}
 # ---------------------------------------------------------------------------
 export PROJECT_NAME="rema-curriculum-v1"
 export BASE_MODEL="Qwen/Qwen2.5-7B-Instruct"
-CURRENT_MODEL_PATH=$BASE_MODEL
+CURRENT_MODEL_PATH=${WARM_START_PATH:-$BASE_MODEL}
 
 MAX_NUM_TURNS=4
 NUM_TRAIN_CONVS=2
@@ -181,8 +201,8 @@ kl_coef=0.0005
 LAM_TOKEN_LEVEL=1.0
 GAMMA_TURN_LEVEL=1.0
 REPLAY_MIX_RATIO=0
-TEST_SAVE_FREQ=5
-NUM_EPOCHS=50
+TEST_SAVE_FREQ=${TEST_SAVE_FREQ_OVERRIDE:-5}
+NUM_EPOCHS=${NUM_EPOCHS_OVERRIDE:-50}
 PPO_EPOCHS=2
 REWARD_TYPE=persession
 COMPRESSION_PENALTY=${COMPRESSION_PENALTY:-0.3}
@@ -272,19 +292,22 @@ set_common_flags() {
         algorithm.filter_groups.enable=True
         trainer.logger='["console","wandb"]'
         $POLICY_EXTRA_FLAGS
+        +actor_rollout_ref.rollout.variance_selector=$([ "$VARIANCE_SELECTOR" = "1" ] && echo True || echo False)
+        $SELECTOR_EXTRA_FLAGS
     )
 }
 
 preprocess() {
     python data/locomo/data_preprocess.py --max_sessions "$1" \
         --train_convs $NUM_TRAIN_CONVS --val_convs $NUM_VAL_CONVS --test_convs $NUM_TEST_CONVS \
-        --seed $DATA_SEED --output_dir "$DATASET_DIR"
+        --seed $DATA_SEED --output_dir "$DATASET_DIR" \
+        ${SESSION_IDS_JSON:+--session_ids_json "$SESSION_IDS_JSON"}
 }
 
 for STAGE_SESSIONS in "${STAGES[@]}"; do
     echo "[train] STARTING STAGE: $STAGE_SESSIONS sessions (model: $CURRENT_MODEL_PATH)"
 
-    export STAGE_EXP_NAME="curr_${STAGE_SESSIONS}sess_${JOB_ID}_${MAX_NUM_TURNS}turns_${PPO_EPOCHS}ppo_Kl${kl_loss_coef}_${REWARD_TYPE}_${COMPRESSION_PENALTY}addcomp_turn_${algorithm}_${NUM_TRAIN_CONVS}convs${num_rollouts}r_innergrpo${INNER_GPRO_FRAC}sampleQA_vanillaoss120b"
+    export STAGE_EXP_NAME="curr_${STAGE_SESSIONS}sess_${JOB_ID}_${MAX_NUM_TURNS}turns_${PPO_EPOCHS}ppo_Kl${kl_loss_coef}_${REWARD_TYPE}_${COMPRESSION_PENALTY}addcomp_turn_${algorithm}_${NUM_TRAIN_CONVS}convs${num_rollouts}r_innergrpo${INNER_GPRO_FRAC}sampleQA_vanillaoss120b_varsel${VARIANCE_SELECTOR}"
     export HYDRA_RUN_DIR=$WORKSPACE/hydra_${STAGE_EXP_NAME}
     mkdir -p "$HYDRA_RUN_DIR"
 
@@ -325,6 +348,10 @@ done
 # ---------------------------------------------------------------------------
 # 5) Final test of the best last-stage model on all 32 sessions
 # ---------------------------------------------------------------------------
+if [ "$SKIP_FINAL_TEST" = "1" ]; then
+    echo "[train] SKIP_FINAL_TEST=1: skipping the 32-session final test"
+    exit 0
+fi
 echo "[train] STARTING FINAL TEST ON 32 SESSIONS"
 preprocess 32 || { echo "[train] ERROR: preprocessing failed"; exit 1; }
 set_common_flags

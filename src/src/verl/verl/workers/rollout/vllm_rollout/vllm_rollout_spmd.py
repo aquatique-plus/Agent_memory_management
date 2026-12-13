@@ -25,6 +25,7 @@ When working with Megatron:
 - After inference, all the parameters that doesn't belong to this pp rank is freed.
 """
 import json
+import os
 import numpy as np
 from typing import Dict, List, Optional, Tuple
 from contextlib import contextmanager
@@ -43,6 +44,7 @@ from verl.rema_trainer.memory.memory_core.memory_manager import (
 )
 from verl.rema_trainer.memory.memory_core.prompt_generator import format_turns_for_prompt, generate_memory_prompt_using_facts, format_memory_for_prompt
 from verl.rema_trainer.memory.utils.parse_response import extract_llm_json_from_response
+from verl.rema_trainer.memory.utils.date_normalizer import normalize_facts
 from verl.workers.rollout.base import BaseRollout
 from vllm.distributed import parallel_state as vllm_ps
 from vllm import LLM, SamplingParams
@@ -391,7 +393,7 @@ class vLLMRollout(BaseRollout):
 
         return prompts
     
-    def generate_memory_prompts(self, sample_ids, chunk_ids, facts_responses, epochs, split, conv_memories=None, rollout_batch_indices=None, snapshot_suffix: str = "") -> Tuple[List[str], List[Memory], MemoryManager]:
+    def generate_memory_prompts(self, sample_ids, chunk_ids, facts_responses, epochs, split, conv_memories=None, rollout_batch_indices=None, snapshot_suffix: str = "", turns_json=None) -> Tuple[List[str], List[Memory], MemoryManager]:
         """Load memory snapshots before multi-turn generation and generate memory-augmented prompts for each sample.
         
         Args:
@@ -445,6 +447,7 @@ class vLLMRollout(BaseRollout):
         
         # Store prompts for each sample
         prompts = []
+        date_facts = date_rewritten = date_recovered = 0
         
         # Generate prompts using the memories (either loaded or provided)
         for i in range(len(sample_ids)):
@@ -454,6 +457,19 @@ class vLLMRollout(BaseRollout):
             else:
                 # remove the _parse_success key from facts_data
                 facts_data.pop("_parse_success", None)
+
+            # REMA_DATE_NORMALIZE=1 (ported from teammate hw627): relative dates in the facts -> absolute,
+            # using the session date of the source turn, before the memory manager sees them.
+            if turns_json is not None and os.environ.get("REMA_DATE_NORMALIZE", "0") == "1":
+                raw_facts = facts_data.get("facts", [])
+                if isinstance(raw_facts, list):
+                    turns = turns_json[i]
+                    if isinstance(turns, str):
+                        turns = json.loads(turns)
+                    facts_data["facts"], _date_stats = normalize_facts(raw_facts, turns)
+                    date_rewritten += _date_stats["rewritten"]
+                    date_recovered += _date_stats["recovered"]
+                    date_facts += len(raw_facts)
 
             # print(f"idx: {i} - Generating memory prompt for conv {sample_ids[i]}, with {len(conv_memories)} pre-loaded memories, with {len(facts_data.get('facts', []))} facts")
             prompt = generate_memory_prompt_using_facts(
@@ -466,6 +482,8 @@ class vLLMRollout(BaseRollout):
 
             prompts.append(prompt)
 
+        if date_facts:
+            print(f"[date] facts {date_facts} rewritten {date_rewritten} recovered {date_recovered}", flush=True)
         return prompts, conv_memories, shared_manager
 
     def generate_single_agent_prompts(
@@ -1163,6 +1181,7 @@ class vLLMRollout(BaseRollout):
                         conv_memories=unfinished_conv_memories,
                         rollout_batch_indices=unfinished_rollout_batch_indices,
                         snapshot_suffix=prompts.meta_info.get("memory_snapshot_suffix", ""),
+                        turns_json=[prompts.non_tensor_batch["turns_json"][idx] for idx in unfinished_indices],
                     )
                     
                     # Rebuild full arrays for next iteration

@@ -11,6 +11,7 @@ from datetime import datetime
 from dotenv import load_dotenv
 from rank_bm25 import BM25Okapi
 from verl.rema_trainer.memory.memory_core.embedding_cache import get_cache
+from verl.rema_trainer.memory.utils.near_duplicate import contained
 
 # Load env once at module level instead of per-embedding call
 load_dotenv()
@@ -244,6 +245,14 @@ class Memory:
                 # Return existing memory instead of creating a duplicate row.
                 return existing_memory
         
+        # REMA_DEDUP=1 (ported from teammate hw627): merge a near-duplicate INSERT of the same session.
+        if os.environ.get("REMA_DEDUP", "0") == "1":
+            merged = self._merge_same_session_duplicate(
+                sample_id, session_id, session_time, speaker, content, dia_id
+            )
+            if merged is not None:
+                return merged
+
         memory_id = self._generate_memory_id()
         
         turn_data = {
@@ -441,6 +450,50 @@ class Memory:
         
         return results
     
+    def _merge_same_session_duplicate(
+        self, sample_id, session_id, session_time, speaker, content, dia_id
+    ):
+        """Merge an INSERT that repeats an entry of the SAME session.
+
+        Same speaker, and one text is contained in the other (near_duplicate).
+        The longer text is kept and the new dia_id is added to the existing entry.
+        Entries touched by another session are never merged here: whether a later
+        session repeats or changes a fact is the memory manager's decision.
+        Returns the existing entry, or None when nothing matches.
+        """
+        for entry in self.memories:
+            if (
+                entry["sample_id"] != sample_id
+                or entry["speaker"] != speaker
+                or entry.get("first_session_id", entry.get("session_id")) != session_id
+                or entry.get("last_session_id", entry.get("session_id")) != session_id
+            ):
+                continue
+            if contained(content, entry["content"]):
+                kept = entry["content"]
+            elif contained(entry["content"], content):
+                kept = content
+            else:
+                continue
+            self.dedup_merged = getattr(self, "dedup_merged", 0) + 1
+            print(f"[dedup] {sample_id} session {session_id} | new: {content!r} | "
+                  f"existing: {entry['content']!r} | kept: {kept!r}", flush=True)
+            if kept != entry["content"]:
+                return self.update(
+                    entry["memory_id"], kept, dia_id,
+                    session_id=session_id, session_time=session_time,
+                )
+            if dia_id not in entry.setdefault("dia_ids", []):
+                entry["dia_ids"].append(dia_id)
+            self.dia_ids_set.add(dia_id)
+            mention = {"dia_id": dia_id, "session_id": session_id, "session_time": session_time}
+            history = entry.setdefault("mention_history", [])
+            if mention not in history:
+                history.append(mention)
+                entry["mention_history"] = history[-20:]
+            return entry
+        return None
+
     def update(
         self,
         memory_id: str,

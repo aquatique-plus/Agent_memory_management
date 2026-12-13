@@ -5,6 +5,7 @@ This module generates prompts for the LLM to decide what memory operations to pe
 based on conversation turns and existing memory state from a Memory instance.
 """
 
+import os
 from typing import List, Dict, Any
 import json
 from pathlib import Path
@@ -178,6 +179,10 @@ def format_memory_for_prompt_for_facts(
                         "content": memory_dict.get("content"),
                         "dia_ids": memory_dict.get("dia_ids", [])
                     }
+                    if os.environ.get("REMA_SHOW_UPDATE_DATES", "0") == "1":
+                        last = memory_dict.get("last_session_time")
+                        if last and last != memory_dict.get("session_time"):
+                            global_memory_entries[memory_id]["last_updated"] = last
                 elif similarity_score > global_scores.get(memory_id, 0):
                     global_scores[memory_id] = similarity_score
 

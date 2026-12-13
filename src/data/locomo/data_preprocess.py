@@ -49,6 +49,57 @@ MOVE_ALL_QAS_TO_LAST_CHUNK_FOR_TEST = True  # If True, move all QAs to last chun
 CREATE_MICRO_TRAIN = True  # Set to True to create micro_train.{json,parquet}
 MICRO_TRAIN_CHUNKS = 10     # Number of chunks for micro training (for learnability testing)
 
+
+# ===== SESSION WHITELIST (custom curriculum stages) =====
+# Optional {sample_id: [session numbers]} map loaded from --session_ids_json. A listed conversation is
+# rebuilt as a "virtual" conversation that contains only those sessions, renumbered 1..K in order, so
+# everything downstream (chunk_id, session_id, dia_id, per-session F1 indexing) stays contiguous.
+# QAs whose evidence touches a dropped session are removed, since the memory never sees that dialogue.
+SESSION_WHITELIST = None
+
+_DIA_RE = re.compile(r"^D(\d+):(\d+)$")
+
+
+def remap_conversation_sessions(conv, keep_sessions):
+    """Return (new_conv, kept_qas, dropped_qas, mapping) keeping only `keep_sessions`, renumbered 1..K."""
+    keep = sorted(set(int(s) for s in keep_sessions))
+    mapping = {old: new for new, old in enumerate(keep, start=1)}
+    conversation = conv.get("conversation", {})
+    missing = [s for s in keep if f"session_{s}" not in conversation]
+    if missing:
+        raise ValueError(f"{conv.get('sample_id')}: sessions {missing} not in conversation")
+
+    new_conversation = {k: v for k, v in conversation.items() if not k.startswith("session_")}
+    for old, new in mapping.items():
+        new_turns = []
+        for t in conversation[f"session_{old}"]:
+            t = dict(t)
+            m = _DIA_RE.match(str(t.get("dia_id", "")))
+            if m:
+                t["dia_id"] = f"D{new}:{m.group(2)}"
+            new_turns.append(t)
+        new_conversation[f"session_{new}"] = new_turns
+        if f"session_{old}_date_time" in conversation:
+            new_conversation[f"session_{new}_date_time"] = conversation[f"session_{old}_date_time"]
+
+    kept_qas, dropped = [], 0
+    for qa in conv.get("qa", []):
+        evidence = qa.get("evidence", []) or []
+        parsed = [_DIA_RE.match(str(e)) for e in evidence]
+        ev_sessions = [int(m.group(1)) for m in parsed if m]
+        if any(s not in mapping for s in ev_sessions):
+            dropped += 1
+            continue
+        qa = dict(qa)
+        qa["evidence"] = [f"D{mapping[int(m.group(1))]}:{m.group(2)}" for m in parsed if m]
+        kept_qas.append(qa)
+
+    new_conv = dict(conv)
+    new_conv["conversation"] = new_conversation
+    new_conv["qa"] = kept_qas
+    new_conv["orig_session_map"] = {str(new): old for old, new in mapping.items()}
+    return new_conv, len(kept_qas), dropped, mapping
+
 # ===== HELPERS =====
 def _tokenize(text: str) -> list:
     """Simple tokenization: lowercase, split on whitespace and punctuation."""
@@ -610,9 +661,21 @@ def process_locomo10(data_path=INPUT_JSON, output_dir=OUTPUT_DIR):
     """Process LoCoMo10 dataset and create train/test/val splits."""
     
     # Create output directory
-    output_dir.mkdir(exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
     
     data = json.loads(Path(data_path).read_text(encoding="utf-8"))
+
+    if SESSION_WHITELIST:
+        known = {conv.get("sample_id") for conv in data}
+        unknown = sorted(set(SESSION_WHITELIST) - known)
+        if unknown:
+            raise ValueError(f"--session_ids_json lists unknown conversations: {unknown}")
+        for i, conv in enumerate(data):
+            sid = conv.get("sample_id")
+            if sid in SESSION_WHITELIST:
+                data[i], n_kept, n_dropped, mapping = remap_conversation_sessions(conv, SESSION_WHITELIST[sid])
+                print(f"📌 {sid}: keeping sessions {sorted(mapping)} -> 1..{len(mapping)}; "
+                      f"QAs kept {n_kept}, dropped {n_dropped} (evidence in excluded sessions)")
     
     from collections import defaultdict
     
@@ -689,7 +752,9 @@ def process_locomo10(data_path=INPUT_JSON, output_dir=OUTPUT_DIR):
         
         # Apply MAX_SESSION only to training conversations;
         # val/test always use all sessions for consistent evaluation
-        if sample_id in train_conv_id_set:
+        if SESSION_WHITELIST and sample_id in SESSION_WHITELIST:
+            max_session_limit = None  # the whitelist already defines exactly which sessions to keep
+        elif sample_id in train_conv_id_set:
             max_session_limit = MAX_SESSION
         else:
             max_session_limit = None  # No truncation for val/test
@@ -1028,6 +1093,9 @@ if __name__ == "__main__":
     parser.add_argument("--val_convs", type=int, default=None, help="Number of validation conversations (overrides global VAL_CONVS)")
     parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility")
     parser.add_argument("--output_dir", type=str, default=None, help="Output directory for parquet files (default: data/locomo/processed)")
+    parser.add_argument("--session_ids_json", type=str, default=None,
+                        help='JSON file {"conv-43": [1,...,8,9,11,...], ...}: keep only these sessions (renumbered 1..K) '
+                             'for the listed conversations; overrides --max_sessions for them')
     args = parser.parse_args()
     
     # Set random seed if provided
@@ -1051,6 +1119,11 @@ if __name__ == "__main__":
     if args.val_convs is not None:
         VAL_CONVS = args.val_convs
         print(f"🔧 Overriding VAL_CONVS with: {VAL_CONVS}")
+
+    if args.session_ids_json:
+        SESSION_WHITELIST = json.loads(Path(args.session_ids_json).read_text(encoding="utf-8"))
+        print(f"🔧 Session whitelist from {args.session_ids_json}: "
+              + ", ".join(f"{k}={len(v)} sessions" for k, v in SESSION_WHITELIST.items()))
 
     output_dir = Path(args.output_dir) if args.output_dir else OUTPUT_DIR
     if args.output_dir:

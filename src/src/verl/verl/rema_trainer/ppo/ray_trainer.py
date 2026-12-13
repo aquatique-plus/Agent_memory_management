@@ -29,6 +29,7 @@ from pprint import pprint
 from typing import Type, Dict
 from copy import deepcopy
 from collections import defaultdict
+from verl.rema_trainer.ppo.session_selector import SessionSelector
 
 import ray
 import numpy as np
@@ -1740,7 +1741,8 @@ class RayReMATrainer(object):
         with open(os.path.join(local_global_step_folder, 'trainer_state.json'), 'w') as f:
             json.dump({'best_val_acc': self.best_val_acc,
                        'best_global_step': self.best_global_step,
-                       'patience_counter': self.patience_counter}, f)
+                       'patience_counter': self.patience_counter,
+                       'session_selector': self._get_session_selector().state_dict()}, f)
 
         # latest checkpointed iteration tracker (for atomic usage)
         local_latest_checkpointed_iteration = os.path.join(self.config.trainer.default_local_dir,
@@ -1816,6 +1818,7 @@ class RayReMATrainer(object):
             self.best_val_acc = trainer_state['best_val_acc']
             self.best_global_step = trainer_state['best_global_step']
             self.patience_counter = trainer_state['patience_counter']
+            self._get_session_selector().load_state_dict(trainer_state.get('session_selector'))
             print(f'Restored best val acc {self.best_val_acc} at step {self.best_global_step}, '
                   f'patience {self.patience_counter}')
         else:
@@ -1840,6 +1843,12 @@ class RayReMATrainer(object):
                                                     partitions=global_partition_lst,
                                                     prefix=logging_prefix)
         metrics.update(global_balance_stats)
+
+    def _get_session_selector(self):
+        """Selector deciding which sessions get LoGo-GRPO local rerollouts (see session_selector.py)."""
+        if getattr(self, 'session_selector', None) is None:
+            self.session_selector = SessionSelector(self.config.actor_rollout_ref.rollout)
+        return self.session_selector
 
     def fit(self):
         """
@@ -1978,6 +1987,11 @@ class RayReMATrainer(object):
             inner_n = self.config.actor_rollout_ref.rollout.get('inner_n', 1)
             inner_sampling_buffer = []
             evaluated_inner_batches = []
+            if inner_sampling_fraction > 0.0:
+                _selector = self._get_session_selector()
+                _selected = _selector.select(len(self.train_dataloader))
+                print(f"[SELECTOR] step {self.global_steps} variance_selector={_selector.enabled} "
+                      f"selected sessions={sorted(_selected) if _selector.enabled else 'random coin flip'}")
             
             for batch_dict in self.train_dataloader:
                 # print(f"\n{'*'*80}")
@@ -2105,7 +2119,7 @@ class RayReMATrainer(object):
                 if inner_sampling_fraction > 0.0:
                     import random
                     # Decide at the SESSION level whether to do inner sampling
-                    if random.random() < inner_sampling_fraction:
+                    if self._get_session_selector().should_sample(gen_batch.non_tensor_batch['chunk_id'][0]):
                         # We decided to inner-sample this session!
                         # Now, for each unique question/sample in the batch, pick EXACTLY ONE 
                         # of its parallel rollouts to branch off of for inner GRPO.
@@ -2331,9 +2345,18 @@ class RayReMATrainer(object):
                         with _timer('reward_inner', timing_raw):
                             # This evaluates the turn immediately
                             reward_tensor_map_inner = self.reward_fn(inner_eval_batch, compression_penalty=self.config.trainer.compression_penalty)
+
+                        # Session selector feedback: reward variance inside each reroll group (one uid per snapshot).
+                        metrics.update(self._get_session_selector().update_from_inner(
+                            reward_tensor_map_inner,
+                            inner_eval_batch.meta_info.get('agent_roles', ['meta_thinking', 'reasoning']),
+                            inner_eval_batch.non_tensor_batch['uid'],
+                            inner_eval_batch.non_tensor_batch['chunk_id']))
                         
                         # Assign turn-level reward strictly per role (no cross-role fallback).
-                        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+                        # Driver-side reward tensors stay on CPU like the rest of the DataProto batch; when the
+                        # driver process can see a GPU, 'cuda' here broke compute_token_level_scores (cuda vs cpu).
+                        device = torch.device('cpu')
                         max_turns = self.config.actor_rollout_ref.rollout.max_num_turns
                         bsz = len(inner_eval_batch.batch)
 
@@ -2512,7 +2535,9 @@ class RayReMATrainer(object):
                         # --- 4. Propagate Rewards to All Batches ---
                         # print(f"[STEP {self.global_steps}] Propagating rewards to all {len(all_batches)} batches...")
                         
-                        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+                        # Driver-side reward tensors stay on CPU like the rest of the DataProto batch; when the
+                        # driver process can see a GPU, 'cuda' here broke compute_token_level_scores (cuda vs cpu).
+                        device = torch.device('cpu')
                         max_turns = self.config.actor_rollout_ref.rollout.max_num_turns
                         
                         per_session_hits = 0
